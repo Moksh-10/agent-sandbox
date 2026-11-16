@@ -43,7 +43,21 @@ var handlers = map[types.ToolName]handler{
 	types.ToolComputer:  computer,
 	types.ToolExaSearch: mockSearch("exa", 80*time.Millisecond),
 	types.ToolContext7:  mockSearch("context7", 60*time.Millisecond),
+	// fork_sandbox needs the Poller (child poll loop); stub here so the
+	// advertised tool always has a handler. Poller.execute overrides this.
+	types.ToolForkSandbox: forkStub,
 }
+
+func forkStub(string, map[string]string) (string, error) {
+	return "", errors.New("fork_sandbox must run through the worker poller (no control URL in this path)")
+}
+
+// dummySecrets are injected into the cleaned shell environment. Real values
+// never live here — only sbds_ dummies (see secrets/ + egress/).
+var dummySecrets map[string]string
+
+// SetDummySecrets configures placeholder env vars for shell commands.
+func SetDummySecrets(m map[string]string) { dummySecrets = m }
 
 // RunTool executes one call inside workspace. Failures come back as errMsg
 // (not a Go error) because they are data for the model, not for the worker.
@@ -367,6 +381,16 @@ outer:
 			}
 		}
 		out = append(out, kv)
+	}
+	// Placeholders only — the real secret is swapped on egress, never here.
+	for k, v := range dummySecrets {
+		if k == "" || v == "" {
+			continue
+		}
+		out = append(out, k+"="+v)
+	}
+	if proxy := os.Getenv("EGRESS_PROXY_URL"); proxy != "" {
+		out = append(out, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy, "http_proxy="+proxy, "https_proxy="+proxy)
 	}
 	return out
 }

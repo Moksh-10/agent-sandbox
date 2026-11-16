@@ -37,7 +37,10 @@ func Start() {
 		log.Info("sandbox allocator", "mode", "registry")
 	}
 
-	api := &API{Registry: reg, Dispatcher: dispatcher, Hands: hands, Picker: picker, Log: log}
+	api := &API{
+		Registry: reg, Dispatcher: dispatcher, Hands: hands, Picker: picker,
+		Ports: NewPortBook(), Forks: NewForkBook(), Log: log,
+	}
 	mux := http.NewServeMux()
 	api.Mount(mux)
 

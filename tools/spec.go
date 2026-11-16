@@ -227,6 +227,15 @@ var specs = []Spec{
 		},
 	},
 	{
+		Name:        types.ToolForkSandbox,
+		Kind:        KindSandbox,
+		Mutates:     true,
+		Description: "Fork this sandbox into a child with a copy-on-write (or copied) workspace. The child gets a new id and a repaired identity (reseeds entropy, new hostname) before it accepts work — so it does not keep believing it is the parent. Use when you want to try a risky change without touching the current tree. Returns child_id and the identity summary.",
+		Params: []Param{
+			{Name: "label", Type: "string", Description: "optional short label for the child workspace directory"},
+		},
+	},
+	{
 		Name:        types.ToolComputer,
 		Kind:        KindSandbox,
 		Mutates:     true,

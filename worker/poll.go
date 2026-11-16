@@ -12,6 +12,7 @@ import (
 
 	"github.com/Moksh-10/agent-sandbox/platform"
 	"github.com/Moksh-10/agent-sandbox/retry"
+	"github.com/Moksh-10/agent-sandbox/sandbox"
 	"github.com/Moksh-10/agent-sandbox/types"
 )
 
@@ -25,6 +26,13 @@ type Poller struct {
 	Concurrency int
 	Log         *slog.Logger
 	HTTP        *http.Client
+
+	// DummyEnv holds placeholder secrets (sbds_…) injected into shell env so
+	// the machine never holds the real key; egress substitutes on the way out.
+	DummyEnv map[string]string
+	// Identity is set after a fork repair; nil for the original worker.
+	Identity *sandbox.Identity
+	forks    forkState
 
 	// Zero values pick sensible defaults.
 	Backoff      retry.Policy  // pacing of reconnects after failures (Delay only; retries never stop)
@@ -176,13 +184,23 @@ func (p *Poller) poll(ctx context.Context) (*types.ToolCall, int, error) {
 func (p *Poller) execute(call types.ToolCall) {
 	p.Log.Info("execute tool", "tool", call.Name, "call_id", call.ID)
 	start := time.Now()
-	out, errMsg := RunTool(p.Workspace, call)
+	var out, errMsg string
+	switch call.Name {
+	case types.ToolForkSandbox:
+		out, errMsg = p.forkSandbox(call)
+	default:
+		out, errMsg = RunTool(p.Workspace, call)
+	}
 	res := types.ToolResult{
 		CallID: call.ID, Name: call.Name, Output: out, Error: errMsg,
 		StartedAt: start, EndedAt: time.Now(), SandboxID: p.Meta.ID,
 	}
 	if err := p.deliver(res); err != nil {
 		p.Log.Error("could not deliver result", "call_id", call.ID, "error", err)
+	}
+	// Host-side listen discovery after mutating / shell work (kernel snitch).
+	if call.Name == types.ToolShell || call.Name == types.ToolForkSandbox {
+		p.reportListens()
 	}
 }
 

@@ -93,6 +93,8 @@ func Start() {
 	mux := http.NewServeMux()
 	api.Mount(mux)
 
+	startEgressIfConfigured(log)
+
 	srv := platform.NewServer(addr, platform.Wrap(opts, mux))
 	go func() {
 		log.Info("harness listening", "addr", addr, "default_mode", cfg.Mode, "model", cfg.Model, "ollama", cfg.OllamaHost)

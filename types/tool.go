@@ -29,6 +29,10 @@ const (
 	ToolListAsyncTasks  ToolName = "list_async_tasks"
 	ToolCancelAsyncTask ToolName = "cancel_async_task"
 
+	// Fork the current sandbox workspace (CoW when the OS allows it). Runs in
+	// the worker; the child gets a repaired identity before it accepts work.
+	ToolForkSandbox ToolName = "fork_sandbox"
+
 	// Used only by the scripted mock plan; never offered to a real model.
 	ToolExaSearch ToolName = "exa_search"
 	ToolContext7  ToolName = "context7_query"
@@ -58,30 +62,3 @@ type AgentTurn struct {
 	Index int
 	Calls []ToolCall
 }
-
-// transparent proxy - to impelement in future (https://boxd.sh/blog/a-secret-the-machine-never-has)
-// func (s *Substitutor) replaceLiterals(input []byte) []byte {
-//     out := make([]byte, 0, len(input))
-
-//     for i := 0; i < len(input); {
-//         replaced := false
-
-//         for _, token := range s.tokens {
-//             if bytes.HasPrefix(input[i:], token.Dummy) {
-//                 out = append(out, token.Value...)
-//                 i += len(token.Dummy)
-//                 replaced = true
-//                 break
-//             }
-//         }
-
-//         if replaced {
-//             continue
-//         }
-
-//         out = append(out, input[i])
-//         i++
-//     }
-
-//     return out
-// }

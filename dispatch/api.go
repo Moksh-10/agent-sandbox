@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Moksh-10/agent-sandbox/platform"
+	"github.com/Moksh-10/agent-sandbox/sandbox"
 	"github.com/Moksh-10/agent-sandbox/types"
 )
 
@@ -17,6 +18,8 @@ type API struct {
 	Dispatcher *Dispatcher
 	Hands      *Hands
 	Picker     SandboxPicker
+	Ports      *PortBook
+	Forks      *ForkBook
 	Log        *slog.Logger
 }
 
@@ -27,10 +30,13 @@ func (a *API) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/hands/execute", a.execute)
 	mux.HandleFunc("POST /internal/sandboxes/allocate", a.allocate)
 	mux.HandleFunc("POST /internal/sandboxes/release", a.release)
+	mux.HandleFunc("POST /internal/sandboxes/forked", a.sandboxForked)
+	mux.HandleFunc("GET /internal/sandboxes/{id}/ports", a.sandboxPorts)
 	mux.HandleFunc("POST /internal/workers/register", a.registerWorker)
 	mux.HandleFunc("POST /internal/workers/{id}/heartbeat", a.heartbeat)
 	mux.HandleFunc("GET /internal/workers/{id}/poll", a.pollWorker)
 	mux.HandleFunc("POST /internal/workers/{id}/results", a.postResult)
+	mux.HandleFunc("POST /internal/workers/{id}/signals", a.workerSignals)
 }
 
 func (a *API) execute(w http.ResponseWriter, r *http.Request) {
@@ -99,17 +105,22 @@ func (a *API) registerWorker(w http.ResponseWriter, r *http.Request) {
 		BaseURL      string            `json:"base_url"`
 		Capabilities []types.ToolName  `json:"capabilities"`
 		Labels       map[string]string `json:"labels"`
+		ParentID     string            `json:"parent_id"`
+		Workspace    string            `json:"workspace"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
 		platform.Error(w, r, 400, "id required")
 		return
 	}
-	worker := types.SandboxWorker{ID: req.ID, BaseURL: req.BaseURL, Capabilities: req.Capabilities, Labels: req.Labels}
+	worker := types.SandboxWorker{
+		ID: req.ID, BaseURL: req.BaseURL, Capabilities: req.Capabilities, Labels: req.Labels,
+		ParentID: req.ParentID, Workspace: req.Workspace,
+	}
 	if err := a.Registry.Register(r.Context(), worker); err != nil {
 		platform.Error(w, r, 500, err.Error())
 		return
 	}
-	a.Log.Info("sandbox worker registered", "id", worker.ID, "url", worker.BaseURL)
+	a.Log.Info("sandbox worker registered", "id", worker.ID, "url", worker.BaseURL, "parent", worker.ParentID)
 	platform.WriteJSON(w, 200, map[string]string{"status": "registered"})
 }
 
@@ -150,4 +161,53 @@ func (a *API) postResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform.WriteJSON(w, 200, map[string]string{"status": "ok"})
+}
+
+func (a *API) workerSignals(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Listens []sandbox.PortListen `json:"listens"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		platform.Error(w, r, 400, err.Error())
+		return
+	}
+	for i := range body.Listens {
+		if body.Listens[i].SandboxID == "" {
+			body.Listens[i].SandboxID = id
+		}
+	}
+	if a.Ports != nil {
+		a.Ports.Record(body.Listens...)
+	}
+	a.Log.Info("port signals", "worker", id, "n", len(body.Listens))
+	platform.WriteJSON(w, 200, map[string]any{"recorded": len(body.Listens)})
+}
+
+func (a *API) sandboxPorts(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var ports []sandbox.PortListen
+	if a.Ports != nil {
+		ports = a.Ports.List(id)
+	}
+	platform.WriteJSON(w, 200, map[string]any{"sandbox_id": id, "ports": ports})
+}
+
+func (a *API) sandboxForked(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ParentID  string              `json:"parent_id"`
+		ChildID   string              `json:"child_id"`
+		Workspace string              `json:"workspace"`
+		Mailbox   sandbox.ForkMailbox `json:"mailbox"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChildID == "" || req.ParentID == "" {
+		platform.Error(w, r, 400, "parent_id and child_id required")
+		return
+	}
+	if a.Forks != nil {
+		a.Forks.Record(req.ParentID, req.ChildID, req.Workspace, req.Mailbox)
+	}
+	// Child will register itself when its poll loop starts; record lineage now.
+	a.Log.Info("sandbox forked", "parent", req.ParentID, "child", req.ChildID, "workspace", req.Workspace)
+	platform.WriteJSON(w, 200, map[string]string{"status": "recorded", "child_id": req.ChildID})
 }

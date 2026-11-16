@@ -39,7 +39,7 @@ Because every step lands in the log first, the harness holds no state worth keep
 
 | Kind | Tools | Runs in | Why there |
 |------|-------|---------|-----------|
-| sandbox | `list_dir`, `read_file`, `write_file`, `edit_file`, `grep`, `shell`, `computer` | the worker, inside the workspace | this is where model-written commands execute |
+| sandbox | `list_dir`, `read_file`, `write_file`, `edit_file`, `grep`, `shell`, `computer`, `fork_sandbox` | the worker, inside the workspace | this is where model-written commands execute |
 | gateway | `web_search` (Exa), `resolve_library_id` + `query_docs` (Context7) | the harness | they need API keys, which must never be reachable from the sandbox |
 | control | `await_tools`, `list_async_jobs`, `start_async_task`, `check_async_task`, `list_async_tasks`, `cancel_async_task` | the harness loop | orchestrate async work; never leave the process |
 
@@ -70,6 +70,17 @@ Aligned with how Anthropic, OpenAI/Codex, and Cursor describe the loop:
 | Cursor / OpenAI extras | browser DOM tools *or* desktop driver / `exec_js` | virtual desktop backend now; real X11/Playwright can replace `worker/computer.go` later without changing the tool contract |
 
 Prompting tip (from Anthropic): after a short group of actions, read the screenshot description and only then continue.
+
+### Boxd deep dives (learning stand-ins)
+
+Mapped from [boxd's deep dive series](https://boxd.sh/blog/) onto this process split — not a real VMM/kernel:
+
+| Post | Mechanism here |
+|------|----------------|
+| [A secret the machine never has](https://boxd.sh/blog/a-secret-the-machine-never-has/) | Harness optional `EGRESS_ADDR` proxy (`egress/`) + `secrets.Substitutor`. Worker shell gets `sbds_…` dummies from `.agent/dummy-secrets.env` and never the real `EXA_API_KEY`. Verdicts: deny / splice / substitute. Upstream is re-resolved; private IPs refused. HTTPS substitute needs TLS MITM in production; this proxy splices CONNECT or returns 501 for substitute hosts. |
+| [fork(), but for somebody else's process](https://boxd.sh/blog/fork-for-somebody-elses-process/) | `fork_sandbox` CoW-copies the workspace (`sandbox.CloneTree`: clonefile on macOS, reflink on Linux when the FS allows, else byte copy). Child worker id starts its own poll loop. |
+| [Every clone wakes up confused](https://boxd.sh/blog/every-clone-wakes-up-confused/) | Before the child accepts work: `sandbox.NewMailbox` + `Repair` — magic check, **reseed entropy first**, then new hostname/id. Events/lineage land on dispatch (`POST /internal/sandboxes/forked`). |
+| [My kernel snitches](https://boxd.sh/blog/my-kernel-snitches/) | After `shell` / fork, the worker observes LISTEN ports from outside (`/proc/net/tcp` or `lsof`) and posts 8-byte-shaped triggers as JSON signals. Dispatch `PortBook` answers `GET /internal/sandboxes/{id}/ports`. We do not trust a model claim about its port. |
 
 A gateway tool is offered only when its key is configured; the system prompt only mentions offered tools. `AGENT_READONLY` drops every tool marked as mutating, and `AGENT_TOOLS` is an allowlist. A call to a tool that was not offered is rejected even if the model invents it.
 
@@ -135,7 +146,7 @@ The worker only makes outbound calls (`GET /internal/workers/{id}/poll`, `POST �
 
 ## Reading order
 
-`types/event.go` → `session/store.go` → `tools/spec.go` → `harness/agent.go` → `harness/async.go` → `harness/tasks.go` → `harness/history.go` → `harness/compact.go` → `llm/ollama.go` → `gateway/upstream.go` → `gateway/exa.go` → `dispatch/dispatcher.go` → `worker/poll.go` → `worker/tools.go` → `worker/computer.go`
+`types/event.go` → `session/store.go` → `tools/spec.go` → `harness/agent.go` → `harness/async.go` → `harness/tasks.go` → `harness/history.go` → `harness/compact.go` → `llm/ollama.go` → `gateway/upstream.go` → `gateway/exa.go` → `secrets/substitute.go` → `egress/proxy.go` → `sandbox/cow.go` → `sandbox/identity.go` → `sandbox/snitch.go` → `dispatch/dispatcher.go` → `dispatch/ports.go` → `worker/poll.go` → `worker/fork.go` → `worker/tools.go` → `worker/computer.go`
 
 ## References
 
@@ -150,3 +161,8 @@ Full list with links lives in the [README](../README.md#references). The main on
 - [Computer use tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) — Anthropic
 - [Cursor agents can now control their own computers](https://cursor.com/blog/agent-computer-use) — Cursor
 - [OpenTelemetry → Langfuse](https://langfuse.com/docs/opentelemetry/get-started) — tracing
+- [boxd blog](https://boxd.sh/blog/) — sandbox deep dives
+- [A secret the machine never has](https://boxd.sh/blog/a-secret-the-machine-never-has/) — egress substitution
+- [fork(), but for somebody else's process](https://boxd.sh/blog/fork-for-somebody-elses-process/) — CoW fork
+- [Every clone wakes up confused](https://boxd.sh/blog/every-clone-wakes-up-confused/) — post-fork identity
+- [My kernel snitches](https://boxd.sh/blog/my-kernel-snitches/) — listen discovery

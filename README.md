@@ -82,6 +82,17 @@ Wake itself is already async: `POST …/wake` returns `202` and runs in the back
 
 `computer` follows the Anthropic / OpenAI action set on a 1280×720 virtual desktop in the sandbox (`screenshot`, `left_click`, `type`, `key`, `scroll`, `wait`, `zoom`, …). Each action returns an updated screenshot (`.agent/desktop.png`) plus a text description. Multiple `computer` calls in one turn run **in order**. Swap `worker/computer.go` for xdotool/Playwright later; keep the same tool contract.
 
+### Boxd-shaped sandbox mechanics
+
+Four deep dives from [boxd](https://boxd.sh/blog/) mapped onto this split (learning stand-ins, not a patched guest kernel):
+
+| Deep dive | Here |
+|-----------|------|
+| [A secret the machine never has](https://boxd.sh/blog/a-secret-the-machine-never-has/) | `secrets/` + `egress/` on the harness: sandbox gets `sbds_…` dummies; real keys substituted on allowlisted HTTP egress |
+| [fork(), but for somebody else's process](https://boxd.sh/blog/fork-for-somebody-elses-process/) | `fork_sandbox` tool + `sandbox.CloneTree` (APFS clonefile / Linux reflink when available) |
+| [Every clone wakes up confused](https://boxd.sh/blog/every-clone-wakes-up-confused/) | fork mailbox + `sandbox.Repair` reseeds entropy and renames the child before it polls |
+| [My kernel snitches](https://boxd.sh/blog/my-kernel-snitches/) | worker observes LISTEN ports and posts signals; dispatch `GET /internal/sandboxes/{id}/ports` |
+
 All settings live in `.env` (see `.env.example`) and are validated at startup.
 
 ### Langfuse (cloud)
@@ -126,8 +137,11 @@ llm/        Provider interface + Ollama client
 tools/      tool specs (what the model sees), validation, output truncation
 gateway/    credentialed tools (Exa, Context7); runs on the harness side
 worker/     the hands: runs sandbox tools inside the workspace, polls dispatch
-dispatch/   worker registry, tool queue, sandbox allocation
+dispatch/   worker registry, tool queue, sandbox allocation, port book
 hands/      HTTP client the harness uses to reach dispatch
+secrets/    dummy tokens + pure substitutor (boxd: secret the machine never has)
+egress/     allowlisted forward proxy; substitute / splice / deny
+sandbox/    CoW clone, fork mailbox / identity repair, listen observation
 retry/      jittered retries and a circuit breaker for outbound calls
 langfuse/   optional Langfuse Cloud tracing via OTLP (harness)
 platform/   shared HTTP plumbing: request ids, access logs, auth, error shape
@@ -154,6 +168,11 @@ Posts and docs this project learns from (architecture, async agents, computer us
 | In-IDE browser tools (navigate, click, screenshot) | [Browser](https://cursor.com/docs/agent/tools/browser) — Cursor |
 | Self-hosted worker computer use | [Computer use and desktop sharing](https://cursor.com/docs/cloud-agent/self-hosted/computer-use) — Cursor |
 | Tracing via OTLP (what `langfuse/` implements) | [OpenTelemetry for Langfuse](https://langfuse.com/docs/opentelemetry/get-started) — Langfuse |
+| Sandbox blog index | [boxd blog](https://boxd.sh/blog/) — boxd |
+| Dummy secrets on egress (not in the guest) | [A secret the machine never has](https://boxd.sh/blog/a-secret-the-machine-never-has/) — boxd |
+| CoW fork between unrelated “machines” | [fork(), but for somebody else's process](https://boxd.sh/blog/fork-for-somebody-elses-process/) — boxd |
+| Post-fork identity / entropy repair | [Every clone wakes up confused](https://boxd.sh/blog/every-clone-wakes-up-confused/) — boxd |
+| Host learns listen ports without trusting the guest | [My kernel snitches](https://boxd.sh/blog/my-kernel-snitches/) — boxd |
 
 More detail on how those map onto processes and tools: [docs/architecture.md](docs/architecture.md).
 
@@ -162,3 +181,4 @@ More detail on how those map onto processes and tools: [docs/architecture.md](do
 - `main` - original monolithic control plane
 - `outbound-poll-worker` - workers pull tool calls instead of being called
 - `managed-agents` - session / harness / dispatch / worker split, the Ollama agent, and the gateway tools
+- `boxd-deep-dives` - secrets/egress, sandbox fork + identity repair, port snitch

@@ -15,6 +15,7 @@ func RegisterWithControl(ctx context.Context, controlURL, token string, w types.
 	body, _ := json.Marshal(map[string]any{
 		"id": w.ID, "base_url": w.BaseURL,
 		"capabilities": w.Capabilities, "labels": w.Labels,
+		"parent_id": w.ParentID, "workspace": w.Workspace,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, controlURL+"/internal/workers/register", bytes.NewReader(body))
 	if err != nil {

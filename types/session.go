@@ -22,4 +22,6 @@ type Session struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	ErrorMessage string
+	// FinalMessage is the agent's closing answer (real agent mode only).
+	FinalMessage string
 }

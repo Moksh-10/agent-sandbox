@@ -1,3 +1,4 @@
-// Package worker runs tools inside the sandbox VM (read, write, shell, …).
-// No agent loop here — only POST /v1/tools/execute.
+// Package worker is the hands: it runs inside the sandbox, polls dispatch for
+// tool calls, executes them against the workspace, and posts results back.
+// There is no agent loop here and no inbound port.
 package worker

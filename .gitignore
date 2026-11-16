@@ -30,6 +30,8 @@ go.work.sum
 /tmp/
 /agent-note.txt
 /summary.txt
+# files the mock plan / agent write inside the sandbox workspace
+/.agent/
 
 # OS
 .DS_Store

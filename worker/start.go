@@ -3,76 +3,68 @@ package worker
 import (
 	"context"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
-	"time"
 
 	"github.com/Moksh-10/agent-sandbox/config"
+	"github.com/Moksh-10/agent-sandbox/platform"
+	"github.com/Moksh-10/agent-sandbox/secrets"
 	"github.com/Moksh-10/agent-sandbox/types"
 )
 
 func Start() {
 	config.LoadDotEnvFromWD()
-	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	log := platform.NewLogger("worker")
 
-	token := os.Getenv("SB_AGENT_TOKEN")
-	workerID := env("SANDBOX_WORKER_ID", "sandbox-local-1")
-	addr := env("SANDBOX_WORKER_ADDR", ":9090")
-	publicURL := env("SANDBOX_PUBLIC_URL", "http://127.0.0.1:9090")
-	controlURL := env("CONTROL_PLANE_URL", "http://127.0.0.1:8080")
-	workspace := env("SANDBOX_WORKSPACE", ".")
+	concurrency, _ := strconv.Atoi(env("SANDBOX_WORKER_CONCURRENCY", "4"))
+	workspace, _ := filepath.Abs(env("SANDBOX_WORKSPACE", "."))
+	dummies := loadDummySecrets(log)
 
-	srv := &Server{WorkerID: workerID, Workspace: workspace, Log: log}
-	mux := http.NewServeMux()
-	srv.Mount(mux)
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if token != "" && r.Header.Get("Authorization") != "Bearer "+token {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
-
-	httpSrv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		log.Info("sandbox worker listening", "addr", addr, "public_url", publicURL)
-		_ = httpSrv.ListenAndServe()
-	}()
-
-	meta := types.SandboxWorker{
-		ID: workerID, BaseURL: publicURL,
-		Capabilities: []types.ToolName{types.ToolRead, types.ToolWrite, types.ToolShell, types.ToolGrep, types.ToolExaSearch, types.ToolContext7},
+	p := &Poller{
+		ControlURL: env("DISPATCH_URL", env("CONTROL_PLANE_URL", "http://127.0.0.1:8080")),
+		Token:      os.Getenv("SB_AGENT_TOKEN"),
+		Workspace:  workspace,
+		DummyEnv:   dummies,
+		Meta: types.SandboxWorker{
+			ID:           env("SANDBOX_WORKER_ID", "sandbox-local-1"),
+			Capabilities: Capabilities(),
+			Workspace:    workspace,
+		},
+		Concurrency: concurrency,
+		Log:         log,
 	}
+	SetDummySecrets(dummies)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if controlURL != "" {
-		if err := RegisterWithControl(ctx, controlURL, token, meta); err != nil {
-			log.Error("register failed", "error", err)
-		} else {
-			log.Info("registered with control plane", "url", controlURL)
-		}
-		go func() {
-			t := time.NewTicker(15 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					_ = Heartbeat(ctx, controlURL, token, workerID)
-				}
-			}
-		}()
-	}
-
-	<-ctx.Done()
-	_ = httpSrv.Shutdown(context.Background())
+	log.Info("sandbox worker polling", "control", p.ControlURL, "worker_id", p.Meta.ID, "workspace", workspace, "dummy_secrets", len(dummies))
+	p.Run(ctx)
 	log.Info("sandbox worker stopped")
+}
+
+func loadDummySecrets(log *slog.Logger) map[string]string {
+	path := env("SANDBOX_DUMMY_SECRETS_FILE", ".agent/dummy-secrets.env")
+	if b, err := secrets.LoadBundle(path); err == nil && len(b) > 0 {
+		log.Info("loaded dummy secrets bundle", "path", path, "n", len(b))
+		return b
+	}
+	if raw := os.Getenv("SANDBOX_DUMMY_SECRETS"); raw != "" {
+		out := map[string]string{}
+		for _, part := range strings.Split(raw, ",") {
+			name, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok || !secrets.IsDummy(val) {
+				continue
+			}
+			out[name] = val
+		}
+		return out
+	}
+	return nil
 }
 
 func env(k, def string) string {

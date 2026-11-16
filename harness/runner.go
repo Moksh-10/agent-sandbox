@@ -69,6 +69,7 @@ func (r *Runner) offeredTools() []tools.Spec {
 		case r.Config.ReadOnly && s.Mutates:
 		case s.Kind == tools.KindGateway && !gw.Has(s.Name):
 		default:
+			// KindControl and KindSandbox tools need no extra credentials.
 			out = append(out, s)
 		}
 	}

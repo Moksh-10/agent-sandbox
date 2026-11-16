@@ -67,10 +67,18 @@ func TestValidateMessageRestatesTheContract(t *testing.T) {
 
 func TestKinds(t *testing.T) {
 	gateway := map[types.ToolName]bool{types.ToolWebSearch: true, types.ToolResolveLibrary: true, types.ToolQueryDocs: true}
+	control := map[types.ToolName]bool{
+		types.ToolAwaitTools: true, types.ToolListAsyncJobs: true,
+		types.ToolStartAsyncTask: true, types.ToolCheckAsyncTask: true,
+		types.ToolListAsyncTasks: true, types.ToolCancelAsyncTask: true,
+	}
 	for _, s := range Agent() {
 		want := KindSandbox
-		if gateway[s.Name] {
+		switch {
+		case gateway[s.Name]:
 			want = KindGateway
+		case control[s.Name]:
+			want = KindControl
 		}
 		if s.Kind != want || KindOf(s.Name) != want {
 			t.Errorf("%s kind = %s, want %s", s.Name, s.Kind, want)
@@ -79,9 +87,14 @@ func TestKinds(t *testing.T) {
 			t.Errorf("%s: gateway tools do not change the workspace", s.Name)
 		}
 	}
-	for _, name := range []types.ToolName{types.ToolWrite, types.ToolEdit, types.ToolShell} {
+	for _, name := range []types.ToolName{types.ToolWrite, types.ToolEdit, types.ToolShell, types.ToolComputer} {
 		if s, _ := Lookup(name); !s.Mutates {
 			t.Errorf("%s must be marked as mutating so read-only mode drops it", name)
+		}
+	}
+	for _, name := range []types.ToolName{types.ToolShell, types.ToolWebSearch, types.ToolQueryDocs} {
+		if s, _ := Lookup(name); !s.Async {
+			t.Errorf("%s should allow async=true", name)
 		}
 	}
 }

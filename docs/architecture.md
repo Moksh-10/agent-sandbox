@@ -39,8 +39,37 @@ Because every step lands in the log first, the harness holds no state worth keep
 
 | Kind | Tools | Runs in | Why there |
 |------|-------|---------|-----------|
-| sandbox | `list_dir`, `read_file`, `write_file`, `edit_file`, `grep`, `shell` | the worker, inside the workspace | this is where model-written commands execute |
+| sandbox | `list_dir`, `read_file`, `write_file`, `edit_file`, `grep`, `shell`, `computer` | the worker, inside the workspace | this is where model-written commands execute |
 | gateway | `web_search` (Exa), `resolve_library_id` + `query_docs` (Context7) | the harness | they need API keys, which must never be reachable from the sandbox |
+| control | `await_tools`, `list_async_jobs`, `start_async_task`, `check_async_task`, `list_async_tasks`, `cancel_async_task` | the harness loop | orchestrate async work; never leave the process |
+
+### Async tool calling
+
+Tools marked async-capable (`shell`, `web_search`, `query_docs`) accept `async=true`. The harness returns a `status: running` acknowledgement immediately, keeps the loop moving, and either:
+
+- injects the real result as a synthetic user message before the next model step, or
+- returns it from `await_tools`.
+
+Outstanding jobs are drained before the session completes. (In-memory jobs do not survive a harness crash; the session log still has the placeholder.)
+
+### Async agents / background subagents
+
+HTTP wake was already non-blocking (`202` + background goroutine). On top of that, `start_async_task(goal)` runs a nested, shorter agent loop with a private history so the orchestrator stays free. `check_async_task` / `list_async_tasks` / `cancel_async_task` manage those workers; `task.started` / `task.completed` land in the session log.
+
+### Computer use
+
+Aligned with how Anthropic, OpenAI/Codex, and Cursor describe the loop:
+
+| Piece | Industry pattern | Here |
+|-------|------------------|------|
+| Actions | screenshot, left_click, type, key, scroll, wait, drag, zoom | same names on one `computer` tool |
+| Observation | return a **screenshot image** after actions | PNG at `.agent/desktop.png` + text description (Ollama is often text-only today) |
+| Coordinates | pixel space of the screenshot you returned | 1280×720, origin top-left; zoom crops still use full-display coords |
+| Batching | several actions in one turn, **run in order**, halt on first failure | harness runs `computer` calls sequentially and skips the rest of the batch on error |
+| Isolation | dedicated VM / container, no secrets on the desktop | sandbox worker only; keys stay on the harness |
+| Cursor / OpenAI extras | browser DOM tools *or* desktop driver / `exec_js` | virtual desktop backend now; real X11/Playwright can replace `worker/computer.go` later without changing the tool contract |
+
+Prompting tip (from Anthropic): after a short group of actions, read the screenshot description and only then continue.
 
 A gateway tool is offered only when its key is configured; the system prompt only mentions offered tools. `AGENT_READONLY` drops every tool marked as mutating, and `AGENT_TOOLS` is an allowlist. A call to a tool that was not offered is rejected even if the model invents it.
 
@@ -106,4 +135,4 @@ The worker only makes outbound calls (`GET /internal/workers/{id}/poll`, `POST �
 
 ## Reading order
 
-`types/event.go` → `session/store.go` → `tools/spec.go` → `harness/agent.go` → `harness/history.go` → `harness/compact.go` → `llm/ollama.go` → `gateway/upstream.go` → `gateway/exa.go` → `dispatch/dispatcher.go` → `worker/poll.go` → `worker/tools.go`
+`types/event.go` → `session/store.go` → `tools/spec.go` → `harness/agent.go` → `harness/async.go` → `harness/tasks.go` → `harness/history.go` → `harness/compact.go` → `llm/ollama.go` → `gateway/upstream.go` → `gateway/exa.go` → `dispatch/dispatcher.go` → `worker/poll.go` → `worker/tools.go` → `worker/computer.go`

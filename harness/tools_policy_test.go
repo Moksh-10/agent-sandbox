@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Moksh-10/agent-sandbox/llm"
 	"github.com/Moksh-10/agent-sandbox/tools"
@@ -20,6 +21,8 @@ type fakeGateway struct {
 	enabled map[types.ToolName]bool
 	mu      sync.Mutex
 	calls   []types.ToolCall
+	delay   time.Duration
+	onCall  func()
 }
 
 func gatewayWith(names ...types.ToolName) *fakeGateway {
@@ -35,7 +38,14 @@ func (g *fakeGateway) Has(n types.ToolName) bool { return g.enabled[n] }
 func (g *fakeGateway) Execute(_ context.Context, c types.ToolCall) types.ToolResult {
 	g.mu.Lock()
 	g.calls = append(g.calls, c)
+	hook, delay := g.onCall, g.delay
 	g.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	return types.ToolResult{CallID: c.ID, Name: c.Name, Output: "gateway answer for " + c.Arguments["query"]}
 }
 
@@ -361,7 +371,8 @@ func TestAgentCompactsBeforeTheModelSeesAnOverflow(t *testing.T) {
 	steps = append(steps, say("done"))
 	e := newEnv(t, steps...)
 	e.hands.exec = big
-	e.r.Config.ContextBudget = 2500 // tokens; five 4000-byte results would be ~5000
+	e.r.Config.ToolAllowlist = []types.ToolName{types.ToolListDir} // keep tool-def tokens out of the budget math
+	e.r.Config.ContextBudget = 2500                                // tokens; five 4000-byte results would be ~5000
 	if err := e.wake(t); err != nil {
 		t.Fatal(err)
 	}

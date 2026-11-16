@@ -32,12 +32,21 @@ func buildSystemPrompt(offered []tools.Spec) string {
 
 	var extra []string
 	if has[types.ToolWebSearch] {
-		extra = append(extra, "- Use web_search for current facts, error messages, or topics outside the workspace. Quote what you rely on and mention the URL.")
+		extra = append(extra, "- Use web_search for current facts, error messages, or topics outside the workspace. Quote what you rely on and mention the URL. Pass async=true to keep working while it runs.")
 	}
 	if has[types.ToolResolveLibrary] && has[types.ToolQueryDocs] {
-		extra = append(extra, "- For a library's API, call resolve_library_id first, then query_docs with the returned id and one focused question. Prefer this over guessing an API from memory.")
+		extra = append(extra, "- For a library's API, call resolve_library_id first, then query_docs with the returned id and one focused question. Prefer this over guessing an API from memory. Pass async=true on query_docs to overlap other work.")
 	}
-	if !has[types.ToolWrite] && !has[types.ToolEdit] && !has[types.ToolShell] {
+	if has[types.ToolComputer] {
+		extra = append(extra, "- computer is computer-use: 1280×720 virtual desktop. Screenshot (or use the post-action screenshot) before clicking. Coordinates are screenshot pixels from the top-left. Use left_click then type; prefer keyboard shortcuts when clicks miss. After a few actions, read what the screenshot description shows before continuing.")
+	}
+	if has[types.ToolStartAsyncTask] {
+		extra = append(extra, "- For longer background work, start_async_task(goal) returns a task_id immediately; check_async_task / list_async_tasks collect results while you stay responsive.")
+	}
+	if has[types.ToolAwaitTools] {
+		extra = append(extra, "- await_tools waits for outstanding async tool jobs you started with async=true. Completed async results are also injected automatically before each step.")
+	}
+	if !has[types.ToolWrite] && !has[types.ToolEdit] && !has[types.ToolShell] && !has[types.ToolComputer] {
 		extra = append(extra, "- This session is read-only: you can inspect and research, but you cannot change files or run commands.")
 	}
 	if len(extra) > 0 {

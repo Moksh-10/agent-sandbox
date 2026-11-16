@@ -18,6 +18,8 @@ const (
 	EventToolCall         = "tool.call"
 	EventToolResult       = "tool.result"
 	EventTurnCompleted    = "turn.completed"
+	EventTaskStarted      = "task.started"
+	EventTaskCompleted    = "task.completed"
 	EventSessionCompleted = "session.completed"
 	EventSessionFailed    = "session.failed"
 )

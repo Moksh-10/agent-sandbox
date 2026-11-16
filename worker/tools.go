@@ -40,6 +40,7 @@ var handlers = map[types.ToolName]handler{
 	types.ToolEdit:      editFile,
 	types.ToolGrep:      grep,
 	types.ToolShell:     shell,
+	types.ToolComputer:  computer,
 	types.ToolExaSearch: mockSearch("exa", 80*time.Millisecond),
 	types.ToolContext7:  mockSearch("context7", 60*time.Millisecond),
 }

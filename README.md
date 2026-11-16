@@ -63,9 +63,24 @@ EXA_API_KEY=... CONTEXT7_API_KEY=... go test ./gateway -run Live -v
 ### Limiting the agent
 
 ```bash
-AGENT_READONLY=1                    # inspect and research only: no write_file, edit_file or shell
+AGENT_READONLY=1                    # inspect and research only: no write_file, edit_file, shell or computer
 AGENT_TOOLS=read_file,grep,list_dir # offer only these tools
 ```
+
+### Async tools and background tasks
+
+```text
+web_search / query_docs / shell  +  async=true   → start and keep looping
+await_tools / list_async_jobs                    → join or inspect those jobs
+start_async_task(goal)                           → background subagent
+check_async_task / list_async_tasks / cancel_…   → collect or stop it
+```
+
+Wake itself is already async: `POST …/wake` returns `202` and runs in the background; poll the session for events.
+
+### Computer use
+
+`computer` follows the Anthropic / OpenAI action set on a 1280×720 virtual desktop in the sandbox (`screenshot`, `left_click`, `type`, `key`, `scroll`, `wait`, `zoom`, …). Each action returns an updated screenshot (`.agent/desktop.png`) plus a text description. Multiple `computer` calls in one turn run **in order**. Swap `worker/computer.go` for xdotool/Playwright later; keep the same tool contract.
 
 All settings live in `.env` (see `.env.example`) and are validated at startup.
 

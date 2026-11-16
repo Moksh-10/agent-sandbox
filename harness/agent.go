@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,7 +60,9 @@ func (r *Runner) runAgent(ctx context.Context, sess types.Session, events []type
 		pending: rep.Pending,
 		defs:    toolDefs(offered),
 		allowed: allowed,
+		jobs:    newAsyncJobs(),
 	}
+	a.tasks = newTaskManager(a)
 	a.lease = &lease{hands: r.Hands, sessions: r.Sessions, log: r.Log, sessionID: sess.ID, meta: &meta}
 	defer a.lease.release()
 
@@ -85,6 +88,14 @@ type agent struct {
 	defs    []llm.ToolDef
 	allowed map[types.ToolName]bool // tools offered to the model in this session
 
+	jobs  *asyncJobs
+	tasks *taskManager
+
+	// ephemeral subagents keep a private history and must not complete the session.
+	ephemeral bool
+
+	pendingFinal string // set when the model answers without tools; finish() after async drain
+
 	iter       int // model replies so far (persisted across resumes)
 	calls      int // tool calls issued so far
 	emptyCount int
@@ -106,15 +117,37 @@ func (a *agent) run(ctx context.Context) error {
 	}
 
 	for a.iter < cfg.MaxIterations {
+		if err := a.deliverAsync(ctx); err != nil {
+			return err
+		}
 		done, err := a.step(ctx)
 		if err != nil {
 			return err
 		}
 		if done {
-			return nil
+			if err := a.finishPending(ctx); err != nil {
+				return err
+			}
+			return a.finish(ctx, a.pendingFinal, false)
 		}
 	}
+	if err := a.finishPending(ctx); err != nil {
+		return err
+	}
 	return a.wrapUp(ctx)
+}
+
+// finishPending waits for outstanding async tool jobs before the session ends.
+func (a *agent) finishPending(ctx context.Context) error {
+	if a.jobs == nil || a.jobs.runningCount() == 0 {
+		return a.deliverAsync(ctx)
+	}
+	a.r.Log.InfoContext(ctx, "waiting for async tools before finish", "running", a.jobs.runningCount())
+	results, err := a.jobs.await(ctx, nil, 120*time.Second)
+	if err != nil {
+		a.r.Log.WarnContext(ctx, "async wait before finish", "error", err)
+	}
+	return a.injectAsyncResults(ctx, results)
 }
 
 // step performs one model call and, if it asked for tools, runs them.
@@ -142,14 +175,18 @@ func (a *agent) step(ctx context.Context) (done bool, err error) {
 	}
 	a.iter++
 	if len(calls) == 0 {
-		return true, a.finish(ctx, msg.Content, false)
+		// Caller waits for async jobs, then finish() with this content.
+		a.pendingFinal = msg.Content
+		return true, nil
 	}
 
 	results := a.execute(ctx, calls, true)
 	if err := a.record(ctx, calls, results); err != nil {
 		return false, err
 	}
-	_ = a.r.Sessions.Emit(ctx, a.id, types.EventTurnCompleted, map[string]int{"iteration": a.iter, "tools": len(calls)})
+	if !a.ephemeral {
+		_ = a.r.Sessions.Emit(ctx, a.id, types.EventTurnCompleted, map[string]int{"iteration": a.iter, "tools": len(calls)})
+	}
 	return false, nil
 }
 
@@ -271,17 +308,22 @@ func (a *agent) assignIDs(in []llm.ToolCall) []types.ToolCall {
 // execute runs one model turn's calls and returns one result per call, in
 // order. Nothing here returns an error: problems the model can act on
 // (bad arguments, a dead sandbox) become error results it will see.
+//
+// Tools marked Async start in the background and return a "running"
+// acknowledgement; the real output arrives via deliverAsync / await_tools.
 func (a *agent) execute(ctx context.Context, calls []types.ToolCall, announce bool) []types.ToolResult {
 	results := make([]types.ToolResult, len(calls))
 	var runnable []int
 
 	for i, c := range calls {
-		if announce {
+		if announce && !a.ephemeral {
 			_ = a.r.Sessions.Emit(ctx, a.id, types.EventToolCall, c)
 		}
 		switch err := a.precheck(i, c); {
 		case err != nil:
 			results[i] = errorResult(c, err.Error())
+		case tools.KindOf(c.Name) == tools.KindControl:
+			results[i] = a.runControl(ctx, c)
 		default:
 			runnable = append(runnable, i)
 		}
@@ -311,33 +353,69 @@ func (a *agent) execute(ctx context.Context, calls []types.ToolCall, announce bo
 
 	var wg sync.WaitGroup
 	lost := make([]error, len(calls))
+	var computerIdx []int // Anthropic/OpenAI: computer actions in one turn run in order, not in parallel
 	for _, i := range runnable {
-		switch {
-		case tools.KindOf(calls[i].Name) == tools.KindGateway:
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				results[i] = a.execTraced(ctx, calls[i], "gateway", func(tctx context.Context) types.ToolResult {
-					return a.r.gateway().Execute(tctx, calls[i])
-				})
-			}()
-		case results[i].Error != "": // sandbox allocation already failed for this call
-		default:
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				results[i] = a.execTraced(ctx, calls[i], "sandbox", func(tctx context.Context) types.ToolResult {
-					res, err := a.r.Hands.Execute(tctx, slot.SandboxID, calls[i])
-					if err != nil {
-						lost[i] = err
-						return errorResult(calls[i], "the sandbox did not respond ("+err.Error()+"); it may have been replaced, so retry the call or take another approach")
-					}
-					return res
-				})
-			}()
+		if results[i].Error != "" {
+			continue // sandbox allocation already failed
 		}
+		if calls[i].Name == types.ToolComputer {
+			computerIdx = append(computerIdx, i)
+			continue
+		}
+		call := calls[i]
+		kind := "sandbox"
+		if tools.KindOf(call.Name) == tools.KindGateway {
+			kind = "gateway"
+		}
+		run := func(tctx context.Context) types.ToolResult {
+			if kind == "gateway" {
+				return a.r.gateway().Execute(tctx, call)
+			}
+			res, err := a.r.Hands.Execute(tctx, slot.SandboxID, call)
+			if err != nil {
+				lost[i] = err
+				return errorResult(call, "the sandbox did not respond ("+err.Error()+"); it may have been replaced, so retry the call or take another approach")
+			}
+			return res
+		}
+
+		// Async is opt-in per call (argument async=true) on tools marked Spec.Async,
+		// matching OpenAI's async tool calling: the definition allows it, the call chooses it.
+		if isAsyncTool(call.Name) && a.jobs != nil && wantsAsync(call) {
+			results[i] = a.jobs.start(call, func() types.ToolResult {
+				return a.execTraced(ctx, call, kind, run)
+			})
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = a.execTraced(ctx, call, kind, run)
+		}()
 	}
 	wg.Wait()
+
+	// Computer batch: sequential. A type depends on the preceding click having focus.
+	haltComputer := false
+	for _, i := range computerIdx {
+		call := calls[i]
+		if haltComputer {
+			results[i] = errorResult(call, "Not executed: an earlier computer action in this turn failed.")
+			continue
+		}
+		results[i] = a.execTraced(ctx, call, "sandbox", func(tctx context.Context) types.ToolResult {
+			res, err := a.r.Hands.Execute(tctx, slot.SandboxID, call)
+			if err != nil {
+				lost[i] = err
+				return errorResult(call, "the sandbox did not respond ("+err.Error()+"); it may have been replaced, so retry the call or take another approach")
+			}
+			return res
+		})
+		if results[i].Error != "" {
+			haltComputer = true
+		}
+	}
+
 	for _, err := range lost {
 		if err != nil {
 			a.lease.lost(ctx, err.Error())
@@ -345,6 +423,125 @@ func (a *agent) execute(ctx context.Context, calls []types.ToolCall, announce bo
 		}
 	}
 	return results
+}
+
+func (a *agent) runControl(ctx context.Context, c types.ToolCall) types.ToolResult {
+	started := time.Now()
+	out, errMsg := a.handleControl(ctx, c)
+	return types.ToolResult{
+		CallID: c.ID, Name: c.Name, Output: out, Error: errMsg,
+		StartedAt: started, EndedAt: time.Now(),
+	}
+}
+
+func (a *agent) handleControl(ctx context.Context, c types.ToolCall) (string, string) {
+	switch c.Name {
+	case types.ToolListAsyncJobs:
+		if a.jobs == nil {
+			return "(no async tool jobs)", ""
+		}
+		return a.jobs.list(), ""
+	case types.ToolAwaitTools:
+		if a.jobs == nil {
+			return "(no async tool jobs)", ""
+		}
+		timeout := 120 * time.Second
+		if s := strings.TrimSpace(c.Arguments["timeout_seconds"]); s != "" {
+			if n, err := strconv.Atoi(s); err == nil && n > 0 {
+				timeout = time.Duration(n) * time.Second
+			}
+		}
+		results, err := a.jobs.await(ctx, parseCallIDs(c.Arguments["call_ids"]), timeout)
+		// Results are returned in this tool output (already marked delivered),
+		// so we do not also inject them as user messages.
+		if err != nil {
+			return formatAsyncResults(results), err.Error()
+		}
+		return formatAsyncResults(results), ""
+	case types.ToolStartAsyncTask:
+		if a.tasks == nil {
+			return "", "background tasks are not available in this context"
+		}
+		readonly := strings.EqualFold(c.Arguments["readonly"], "true") || c.Arguments["readonly"] == "1"
+		id, err := a.tasks.start(ctx, c.Arguments["goal"], readonly)
+		if err != nil {
+			return "", err.Error()
+		}
+		return "status: running\ntask_id: " + id + "\nUse check_async_task to read the result.", ""
+	case types.ToolCheckAsyncTask:
+		if a.tasks == nil {
+			return "", "background tasks are not available in this context"
+		}
+		out, err := a.tasks.check(c.Arguments["task_id"])
+		if err != nil {
+			return "", err.Error()
+		}
+		return out, ""
+	case types.ToolListAsyncTasks:
+		if a.tasks == nil {
+			return "(no background tasks)", ""
+		}
+		return a.tasks.list(), ""
+	case types.ToolCancelAsyncTask:
+		if a.tasks == nil {
+			return "", "background tasks are not available in this context"
+		}
+		out, err := a.tasks.cancel(c.Arguments["task_id"])
+		if err != nil {
+			return "", err.Error()
+		}
+		return out, ""
+	default:
+		return "", "unknown control tool " + string(c.Name)
+	}
+}
+
+func formatAsyncResults(results []types.ToolResult) string {
+	if len(results) == 0 {
+		return "(no results)"
+	}
+	var b strings.Builder
+	for _, res := range results {
+		fmt.Fprintf(&b, "### %s (%s)\n", res.CallID, res.Name)
+		if res.Error != "" {
+			fmt.Fprintf(&b, "error: %s\n", res.Error)
+		}
+		b.WriteString(res.Output)
+		if !strings.HasSuffix(res.Output, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// deliverAsync injects any finished async tool outputs into the conversation
+// before the next model call (and mentions running background tasks).
+func (a *agent) deliverAsync(ctx context.Context) error {
+	if a.jobs != nil {
+		if err := a.injectAsyncResults(ctx, a.jobs.takeReady()); err != nil {
+			return err
+		}
+	}
+	if a.tasks != nil {
+		if note := a.tasks.runningSnapshot(); note != "" {
+			// Soft reminder only once per step via a short log; the system prompt
+			// already teaches check_async_task. Avoid spamming history.
+			a.r.Log.DebugContext(ctx, "background tasks running", "detail", note)
+		}
+	}
+	return nil
+}
+
+func (a *agent) injectAsyncResults(ctx context.Context, results []types.ToolResult) error {
+	for _, res := range results {
+		text := fmt.Sprintf("[async tool result]\ncall_id: %s\ntool: %s\n%s", res.CallID, res.Name, resultText(res, a.r.Config.MaxResultBytes))
+		if err := a.userMessage(ctx, text, true); err != nil {
+			return err
+		}
+		a.r.Log.InfoContext(ctx, "async tool delivered", "tool", res.Name, "call_id", res.CallID, "error", res.Error != "")
+	}
+	return nil
 }
 
 // execTraced runs one tool call under a Langfuse tool observation.
@@ -385,33 +582,46 @@ func (a *agent) record(ctx context.Context, calls []types.ToolCall, results []ty
 			res.CallID = calls[i].ID
 		}
 		res.Name = calls[i].Name
-		if err := a.r.Sessions.Emit(ctx, a.id, types.EventToolResult, res); err != nil {
-			return fmt.Errorf("recording tool result: %w", err)
+		if !a.ephemeral {
+			if err := a.r.Sessions.Emit(ctx, a.id, types.EventToolResult, res); err != nil {
+				return fmt.Errorf("recording tool result: %w", err)
+			}
 		}
 		a.history = append(a.history, toolMessage(res, a.r.Config.MaxResultBytes))
 		status := "ok"
 		if res.Error != "" {
 			status = "error"
 		}
+		if isAsyncPlaceholder(res) {
+			status = "async"
+		}
 		platform.DefaultMetrics.Inc("tool_calls_total", "tool", string(res.Name), "status", status)
-		a.meta.Completed++
-		a.r.Log.InfoContext(ctx, "tool result", "tool", res.Name, "error", res.Error != "", "bytes", len(res.Output))
+		if !a.ephemeral {
+			a.meta.Completed++
+		}
+		a.r.Log.InfoContext(ctx, "tool result", "tool", res.Name, "error", res.Error != "", "async", isAsyncPlaceholder(res), "bytes", len(res.Output))
 	}
-	_ = a.r.Sessions.PutMeta(ctx, a.id, *a.meta)
+	if !a.ephemeral {
+		_ = a.r.Sessions.PutMeta(ctx, a.id, *a.meta)
+	}
 	return nil
 }
 
 func (a *agent) userMessage(ctx context.Context, text string, synthetic bool) error {
-	if err := a.r.Sessions.Emit(ctx, a.id, types.EventUserMessage, map[string]any{"text": text, "synthetic": synthetic}); err != nil {
-		return fmt.Errorf("recording message: %w", err)
+	if !a.ephemeral {
+		if err := a.r.Sessions.Emit(ctx, a.id, types.EventUserMessage, map[string]any{"text": text, "synthetic": synthetic}); err != nil {
+			return fmt.Errorf("recording message: %w", err)
+		}
 	}
 	a.history = append(a.history, llm.Message{Role: llm.RoleUser, Content: text})
 	return nil
 }
 
 func (a *agent) assistantMessage(ctx context.Context, content string, calls []types.ToolCall) error {
-	if err := a.r.Sessions.Emit(ctx, a.id, types.EventAssistantMessage, types.AssistantMessage{Content: content, ToolCalls: calls}); err != nil {
-		return fmt.Errorf("recording model reply: %w", err)
+	if !a.ephemeral {
+		if err := a.r.Sessions.Emit(ctx, a.id, types.EventAssistantMessage, types.AssistantMessage{Content: content, ToolCalls: calls}); err != nil {
+			return fmt.Errorf("recording model reply: %w", err)
+		}
 	}
 	msg := llm.Message{Role: llm.RoleAssistant, Content: content}
 	for _, c := range calls {
@@ -422,6 +632,9 @@ func (a *agent) assistantMessage(ctx context.Context, content string, calls []ty
 }
 
 func (a *agent) finish(ctx context.Context, final string, budgetExhausted bool) error {
+	if a.ephemeral {
+		return nil // assistant message already recorded in history by step
+	}
 	a.meta.Status = types.SessionCompleted
 	a.meta.FinalMessage = final
 	if err := a.r.Sessions.PutMeta(ctx, a.id, *a.meta); err != nil {

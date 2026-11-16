@@ -18,6 +18,17 @@ const (
 	ToolResolveLibrary ToolName = "resolve_library_id"
 	ToolQueryDocs      ToolName = "query_docs"
 
+	// Computer use: a virtual desktop inside the sandbox (screenshot + input).
+	ToolComputer ToolName = "computer"
+
+	// Harness-local control tools for async work (never sent to the sandbox).
+	ToolAwaitTools      ToolName = "await_tools"
+	ToolListAsyncJobs   ToolName = "list_async_jobs"
+	ToolStartAsyncTask  ToolName = "start_async_task"
+	ToolCheckAsyncTask  ToolName = "check_async_task"
+	ToolListAsyncTasks  ToolName = "list_async_tasks"
+	ToolCancelAsyncTask ToolName = "cancel_async_task"
+
 	// Used only by the scripted mock plan; never offered to a real model.
 	ToolExaSearch ToolName = "exa_search"
 	ToolContext7  ToolName = "context7_query"
@@ -48,8 +59,7 @@ type AgentTurn struct {
 	Calls []ToolCall
 }
 
-
-// transparent proxy - to impelement in future (https://boxd.sh/blog/a-secret-the-machine-never-has) 
+// transparent proxy - to impelement in future (https://boxd.sh/blog/a-secret-the-machine-never-has)
 // func (s *Substitutor) replaceLiterals(input []byte) []byte {
 //     out := make([]byte, 0, len(input))
 

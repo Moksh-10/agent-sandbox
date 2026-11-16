@@ -24,6 +24,8 @@ const (
 	// KindGateway tools run on the harness side. They need credentials, so they
 	// must never run where model-written code runs.
 	KindGateway Kind = "gateway"
+	// KindControl tools run inside the harness loop itself (await, async tasks).
+	KindControl Kind = "control"
 )
 
 type Param struct {
@@ -41,6 +43,11 @@ type Spec struct {
 	Params      []Param
 	// Mutates marks tools that change the workspace; read-only sessions drop them.
 	Mutates bool
+	// Async means the harness may start the call and keep the agent loop moving
+	// without waiting for the result (OpenAI-style async tool calling). The model
+	// gets a "started" acknowledgement and later pulls the real output via
+	// await_tools, or the harness injects it before the next model step.
+	Async bool
 }
 
 // Schema renders the spec as a JSON-schema "parameters" object.
@@ -211,20 +218,49 @@ var specs = []Spec{
 		Name:        types.ToolShell,
 		Kind:        KindSandbox,
 		Mutates:     true,
-		Description: "Run a shell command with the workspace as the working directory. Returns combined stdout and stderr plus the exit status. Commands are killed after the timeout; do not start long-running servers. Do not use it just to read or search files; use read_file and grep.",
+		Async:       true,
+		Description: "Run a shell command with the workspace as the working directory. Returns combined stdout and stderr plus the exit status. Commands are killed after the timeout; do not start long-running servers. Do not use it just to read or search files; use read_file and grep. Pass async=true to keep working while it runs; then call await_tools for the real output.",
 		Params: []Param{
 			{Name: "command", Type: "string", Description: "command line passed to sh -c", Required: true},
 			{Name: "timeout_seconds", Type: "integer", Description: "kill the command after this many seconds (default 30, max 120)"},
+			{Name: "async", Type: "string", Description: "if 'true', start the command and continue without waiting"},
+		},
+	},
+	{
+		Name:        types.ToolComputer,
+		Kind:        KindSandbox,
+		Mutates:     true,
+		Description: "Computer use (Anthropic/OpenAI-style): drive a 1280×720 virtual desktop in the sandbox via screenshot + mouse/keyboard. Always screenshot (or rely on the post-action screenshot) before the next click. Coordinates are screenshot pixels, origin top-left — never relative to a zoom crop. Prefer left_click then type. End a short action group by checking the returned screenshot description. Writes .agent/desktop.png.",
+		Params: []Param{
+			{Name: "action", Type: "string", Description: "screenshot | cursor_position | wait | mouse_move | left_click | right_click | double_click | left_click_drag | type | key | scroll | zoom", Required: true},
+			{Name: "coordinate", Type: "string", Description: "x,y in screenshot pixels (preferred). Alternatives: separate x and y args."},
+			{Name: "x", Type: "integer", Description: "x pixel (alternative to coordinate)"},
+			{Name: "y", Type: "integer", Description: "y pixel (alternative to coordinate)"},
+			{Name: "start_coordinate", Type: "string", Description: "x,y start for left_click_drag"},
+			{Name: "start_x", Type: "integer", Description: "drag start x (alternative to start_coordinate)"},
+			{Name: "start_y", Type: "integer", Description: "drag start y"},
+			{Name: "text", Type: "string", Description: "for type: literal text; for key: Return, Tab, BackSpace, Escape, or ctrl+s"},
+			{Name: "scroll_direction", Type: "string", Description: "up | down | left | right"},
+			{Name: "scroll_amount", Type: "integer", Description: "scroll-wheel clicks (default 3, max 100)"},
+			{Name: "scroll_y", Type: "integer", Description: "legacy: negative = up, positive = down"},
+			{Name: "duration", Type: "integer", Description: "wait duration in seconds (max 30)"},
+			{Name: "region", Type: "string", Description: "zoom crop as x0,y0,x1,y1 in full-display coordinates"},
+			{Name: "x0", Type: "integer", Description: "zoom left"},
+			{Name: "y0", Type: "integer", Description: "zoom top"},
+			{Name: "x1", Type: "integer", Description: "zoom right"},
+			{Name: "y1", Type: "integer", Description: "zoom bottom"},
 		},
 	},
 	{
 		Name:        types.ToolWebSearch,
 		Kind:        KindGateway,
-		Description: "Search the web for current information and return the most relevant excerpts with their URLs. Use it for facts that may have changed, error messages, or topics not in the workspace. Do not use it to look up library API documentation (use resolve_library_id and query_docs) or to inspect workspace files.",
+		Async:       true,
+		Description: "Search the web for current information and return the most relevant excerpts with their URLs. Use it for facts that may have changed, error messages, or topics not in the workspace. Do not use it to look up library API documentation (use resolve_library_id and query_docs) or to inspect workspace files. Pass async=true to keep working while the search runs; then await_tools.",
 		Params: []Param{
 			{Name: "query", Type: "string", Description: "a natural-language description of what you are looking for", Required: true},
 			{Name: "num_results", Type: "integer", Description: "how many results to return, 1-10 (default 5)"},
 			{Name: "include_domains", Type: "string", Description: "optional comma-separated domains or domain/path prefixes to restrict results to, e.g. 'go.dev,pkg.go.dev'"},
+			{Name: "async", Type: "string", Description: "if 'true', start the search and continue without waiting"},
 		},
 	},
 	{
@@ -239,10 +275,58 @@ var specs = []Spec{
 	{
 		Name:        types.ToolQueryDocs,
 		Kind:        KindGateway,
-		Description: "Fetch up-to-date documentation and code examples for a library, for a specific question. Requires a library id from resolve_library_id. Ask one focused question per call.",
+		Async:       true,
+		Description: "Fetch up-to-date documentation and code examples for a library, for a specific question. Requires a library id from resolve_library_id. Ask one focused question per call. Pass async=true to keep working while docs load; then await_tools.",
 		Params: []Param{
 			{Name: "libraryId", Type: "string", Description: "an id returned by resolve_library_id, shaped like /org/project", Required: true},
 			{Name: "query", Type: "string", Description: "the specific question or task, e.g. 'how do I set a request timeout'", Required: true},
+			{Name: "async", Type: "string", Description: "if 'true', start the fetch and continue without waiting"},
+		},
+	},
+	{
+		Name:        types.ToolAwaitTools,
+		Kind:        KindControl,
+		Description: "Wait for one or more async tool jobs to finish and return their real outputs. Use after starting async tools (web_search, query_docs, shell) when you need the results before continuing. Omit call_ids to wait for every outstanding job.",
+		Params: []Param{
+			{Name: "call_ids", Type: "string", Description: "optional comma-separated tool call ids to wait for; empty = all running jobs"},
+			{Name: "timeout_seconds", Type: "integer", Description: "give up after this many seconds (default 120)"},
+		},
+	},
+	{
+		Name:        types.ToolListAsyncJobs,
+		Kind:        KindControl,
+		Description: "List outstanding and recently finished async tool jobs for this session (call id, tool name, status).",
+		Params:      nil,
+	},
+	{
+		Name:        types.ToolStartAsyncTask,
+		Kind:        KindControl,
+		Description: "Start a background subagent on a goal and return immediately with a task id. The subagent can use the same tools (except nesting more tasks). Use check_async_task / list_async_tasks to collect the result while you keep talking to the user.",
+		Params: []Param{
+			{Name: "goal", Type: "string", Description: "what the background subagent should accomplish", Required: true},
+			{Name: "readonly", Type: "string", Description: "if 'true', the subagent cannot mutate the workspace"},
+		},
+	},
+	{
+		Name:        types.ToolCheckAsyncTask,
+		Kind:        KindControl,
+		Description: "Get the status of a background subagent task started with start_async_task. When status is completed or failed, the result field has the outcome.",
+		Params: []Param{
+			{Name: "task_id", Type: "string", Description: "id returned by start_async_task", Required: true},
+		},
+	},
+	{
+		Name:        types.ToolListAsyncTasks,
+		Kind:        KindControl,
+		Description: "List every background subagent task and its status (running, completed, failed, cancelled).",
+		Params:      nil,
+	},
+	{
+		Name:        types.ToolCancelAsyncTask,
+		Kind:        KindControl,
+		Description: "Cancel a running background subagent task.",
+		Params: []Param{
+			{Name: "task_id", Type: "string", Description: "id returned by start_async_task", Required: true},
 		},
 	},
 }

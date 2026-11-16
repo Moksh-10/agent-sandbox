@@ -2,7 +2,7 @@
 
 A learning project: a coding agent where the **brain** (model + loop) and the **hands** (sandboxed tools) run as separate services, with a durable **session log** between them.
 
-The split follows Anthropic's [Scaling Managed Agents](https://www.anthropic.com/research/managed-agents): a stateless harness that can crash and be rebuilt from the session log, and disposable sandboxes that are provisioned only when a tool is actually needed. The loop itself stays deliberately plain, in the spirit of [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) and OpenAI's [Harness engineering](https://openai.com/index/harness-engineering/).
+The split follows Anthropic's [Scaling Managed Agents](https://www.anthropic.com/research/managed-agents): a stateless harness that can crash and be rebuilt from the session log, and disposable sandboxes that are provisioned only when a tool is actually needed. The loop itself stays deliberately plain, in the spirit of [Building effective agents](https://www.anthropic.com/research/building-effective-agents) and OpenAI's [Harness engineering](https://openai.com/index/harness-engineering/). See [References](#references) for every post and doc this repo draws on.
 
 Two ways to run the agent:
 
@@ -135,6 +135,27 @@ factory/    toy sandbox provisioner (stand-in for Instabox/E2B/...)
 types/      shared structs
 cmd/        one main per service, plus play
 ```
+
+## References
+
+Posts and docs this project learns from (architecture, async agents, computer use, observability):
+
+| Topic | Source |
+|-------|--------|
+| Session / harness / sandbox split | [Scaling Managed Agents](https://www.anthropic.com/research/managed-agents) — Anthropic |
+| Simple agent loops vs heavy frameworks | [Building effective agents](https://www.anthropic.com/research/building-effective-agents) — Anthropic |
+| Harness as the product; agents write the code | [Harness engineering](https://openai.com/index/harness-engineering/) — OpenAI |
+| Async subagents / orchestrator stays responsive | [Agents Are Going Async](https://www.langchain.com/blog/agents-are-going-async) — LangChain |
+| Async tool calling (`async: true`, continue without waiting) | [Async tool calling](https://developers.openai.com/api/docs/guides/async-tool-calling) — OpenAI |
+| Computer use (actions, screenshots, batches) | [Computer use](https://developers.openai.com/api/docs/guides/tools-computer-use) — OpenAI |
+| Computer use toolset (coords, zoom, sequential batches) | [Computer use tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) — Anthropic |
+| Computer / browser prompting tips | [Best practices for computer and browser use](https://claude.com/resources/articles/best-practices-for-computer-and-browser-use-with-claude) — Anthropic |
+| Agents with their own VMs + artifacts | [Cursor agents can now control their own computers](https://cursor.com/blog/agent-computer-use) — Cursor |
+| In-IDE browser tools (navigate, click, screenshot) | [Browser](https://cursor.com/docs/agent/tools/browser) — Cursor |
+| Self-hosted worker computer use | [Computer use and desktop sharing](https://cursor.com/docs/cloud-agent/self-hosted/computer-use) — Cursor |
+| Tracing via OTLP (what `langfuse/` implements) | [OpenTelemetry for Langfuse](https://langfuse.com/docs/opentelemetry/get-started) — Langfuse |
+
+More detail on how those map onto processes and tools: [docs/architecture.md](docs/architecture.md).
 
 ## Branches
 

@@ -136,3 +136,17 @@ The worker only makes outbound calls (`GET /internal/workers/{id}/poll`, `POST �
 ## Reading order
 
 `types/event.go` → `session/store.go` → `tools/spec.go` → `harness/agent.go` → `harness/async.go` → `harness/tasks.go` → `harness/history.go` → `harness/compact.go` → `llm/ollama.go` → `gateway/upstream.go` → `gateway/exa.go` → `dispatch/dispatcher.go` → `worker/poll.go` → `worker/tools.go` → `worker/computer.go`
+
+## References
+
+Full list with links lives in the [README](../README.md#references). The main ones for this doc:
+
+- [Scaling Managed Agents](https://www.anthropic.com/research/managed-agents) — session / harness / sandbox
+- [Building effective agents](https://www.anthropic.com/research/building-effective-agents) — keep the loop simple
+- [Harness engineering](https://openai.com/index/harness-engineering/) — invest in the harness
+- [Agents Are Going Async](https://www.langchain.com/blog/agents-are-going-async) — background subagents
+- [Async tool calling](https://developers.openai.com/api/docs/guides/async-tool-calling) — OpenAI
+- [Computer use](https://developers.openai.com/api/docs/guides/tools-computer-use) — OpenAI
+- [Computer use tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) — Anthropic
+- [Cursor agents can now control their own computers](https://cursor.com/blog/agent-computer-use) — Cursor
+- [OpenTelemetry → Langfuse](https://langfuse.com/docs/opentelemetry/get-started) — tracing

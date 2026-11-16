@@ -1,26 +1,76 @@
-# Simulates two machines: control-plane (API / mock agent brain) and sandbox-worker (tools).
-# In production, sandbox-worker runs on isolated VMs; it registers its ephemeral URL with the control plane.
+# The four pieces as separate containers: session log, dispatch, harness (brain)
+# and a sandbox worker (hands). Ollama runs on the host:
+#   ollama serve   (and: ollama pull qwen3)
+#
+#   docker compose -f deploy/docker-compose.yml up --build
+#   curl localhost:8082/ready                     # is everything wired up?
+#   SESSION_SERVICE_URL=http://127.0.0.1:8081 HARNESS_URL=http://127.0.0.1:8082 \
+#     go run ./cmd/play -mode ollama "your task"
+#
+# API keys (optional) go in your shell or a .env next to this file:
+#   EXA_API_KEY, CONTEXT7_API_KEY, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY
+# Only the harness container receives them. The worker, where model-run commands
+# execute, never does.
+x-build: &build
+  context: ..
+  dockerfile: deploy/Dockerfile
+
+x-env: &env
+  SB_AGENT_TOKEN: "dev-token-change-me"
+
+x-probe: &probe
+  interval: 10s
+  timeout: 3s
+  retries: 3
+  start_period: 5s
+
 services:
-  control-plane:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.control-plane
-    ports:
-      - "8080:8080"
+  session:
+    build: { <<: *build, args: { SERVICE: session-service } }
+    environment: { <<: *env, SESSION_ADDR: ":8081" }
+    ports: ["8081:8081"]
+    healthcheck: { <<: *probe, test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/health"] }
+
+  dispatch:
+    build: { <<: *build, args: { SERVICE: dispatch } }
+    environment: { <<: *env, DISPATCH_ADDR: ":8080" }
+    ports: ["8080:8080"]
+    healthcheck: { <<: *probe, test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"] }
+
+  harness:
+    build: { <<: *build, args: { SERVICE: harness } }
     environment:
-      CONTROL_PLANE_ADDR: ":8080"
-      SB_AGENT_TOKEN: "dev-token-change-me"
+      <<: *env
+      HARNESS_ADDR: ":8082"
+      SESSION_SERVICE_URL: "http://session:8081"
+      DISPATCH_URL: "http://dispatch:8080"
+      AGENT_MODE: "ollama"
+      OLLAMA_HOST: "http://host.docker.internal:11434"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen3}"
+      EXA_API_KEY: "${EXA_API_KEY:-}"
+      CONTEXT7_API_KEY: "${CONTEXT7_API_KEY:-}"
+      LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-}"
+      LANGFUSE_SECRET_KEY: "${LANGFUSE_SECRET_KEY:-}"
+      LANGFUSE_BASE_URL: "${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}"
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["8082:8082"]
+    healthcheck: { <<: *probe, test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8082/health"] }
+    depends_on:
+      session: { condition: service_healthy }
+      dispatch: { condition: service_healthy }
 
   sandbox-worker:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.sandbox-worker
+    build: { <<: *build, args: { SERVICE: sandbox-worker } }
     environment:
+      <<: *env
       SANDBOX_WORKER_ID: "sandbox-docker-1"
-      CONTROL_PLANE_URL: "http://control-plane:8080"
-      SB_AGENT_TOKEN: "dev-token-change-me"
+      DISPATCH_URL: "http://dispatch:8080"
       SANDBOX_WORKSPACE: "/workspace"
+    # Match your host user so the agent can write to the mounted directory.
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    working_dir: /workspace
+    # The agent edits files here; mount a scratch copy of a project, not your only copy.
     volumes:
-      - ..:/workspace:ro
+      - ..:/workspace
     depends_on:
-      - control-plane
+      dispatch: { condition: service_healthy }

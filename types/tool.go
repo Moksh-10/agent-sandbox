@@ -5,10 +5,20 @@ import "time"
 type ToolName string
 
 const (
-	ToolRead      ToolName = "read"
-	ToolWrite     ToolName = "write"
-	ToolShell     ToolName = "shell"
-	ToolGrep      ToolName = "grep"
+	ToolRead    ToolName = "read_file"
+	ToolWrite   ToolName = "write_file"
+	ToolEdit    ToolName = "edit_file"
+	ToolListDir ToolName = "list_dir"
+	ToolShell   ToolName = "shell"
+	ToolGrep    ToolName = "grep"
+
+	// Gateway tools run on the harness side, where the API keys live, never
+	// inside the sandbox.
+	ToolWebSearch      ToolName = "web_search"
+	ToolResolveLibrary ToolName = "resolve_library_id"
+	ToolQueryDocs      ToolName = "query_docs"
+
+	// Used only by the scripted mock plan; never offered to a real model.
 	ToolExaSearch ToolName = "exa_search"
 	ToolContext7  ToolName = "context7_query"
 )
@@ -39,7 +49,7 @@ type AgentTurn struct {
 }
 
 
-
+// transparent proxy - to impelement in future (https://boxd.sh/blog/a-secret-the-machine-never-has) 
 // func (s *Substitutor) replaceLiterals(input []byte) []byte {
 //     out := make([]byte, 0, len(input))
 

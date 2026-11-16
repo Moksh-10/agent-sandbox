@@ -1,5 +1,5 @@
 package main
 
-import "github.com/Moksh-10/agent-sandbox/control"
+import "github.com/Moksh-10/agent-sandbox/factory"
 
-func main() { control.StartFactory() }
+func main() { factory.Start() }

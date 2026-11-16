@@ -2,28 +2,28 @@ package worker
 
 import (
 	"context"
-	"log/slog"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
 
 	"github.com/Moksh-10/agent-sandbox/config"
+	"github.com/Moksh-10/agent-sandbox/platform"
 	"github.com/Moksh-10/agent-sandbox/types"
 )
 
 func Start() {
 	config.LoadDotEnvFromWD()
-	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	log := platform.NewLogger("worker")
 
 	concurrency, _ := strconv.Atoi(env("SANDBOX_WORKER_CONCURRENCY", "4"))
 	p := &Poller{
-		ControlURL: env("CONTROL_PLANE_URL", "http://127.0.0.1:8080"),
+		ControlURL: env("DISPATCH_URL", env("CONTROL_PLANE_URL", "http://127.0.0.1:8080")),
 		Token:      os.Getenv("SB_AGENT_TOKEN"),
 		Workspace:  env("SANDBOX_WORKSPACE", "."),
 		Meta: types.SandboxWorker{
 			ID:           env("SANDBOX_WORKER_ID", "sandbox-local-1"),
-			Capabilities: []types.ToolName{types.ToolRead, types.ToolWrite, types.ToolShell, types.ToolGrep, types.ToolExaSearch, types.ToolContext7},
+			Capabilities: Capabilities(),
 		},
 		Concurrency: concurrency,
 		Log:         log,

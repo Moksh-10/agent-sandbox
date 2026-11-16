@@ -37,11 +37,14 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$ROOT/bin/sandbox-worker-linu
 
 echo "==> Sync project to Instabox"
 $IB exec "$MACHINE" -- mkdir -p /data/home/sb-agent
-$IB exec "$MACHINE" -- rm -rf /data/home/sb-agent/cmd /data/home/sb-agent/control /data/home/sb-agent/worker /data/home/sb-agent/types /data/home/sb-agent/config
+SRC_DIRS=(cmd config dispatch docs factory hands harness llm platform session tools types worker)
 $IB cp "$ROOT/bin/sandbox-worker-linux" "$MACHINE:/data/home/sb-agent/sandbox-worker"
 $IB cp "$ROOT/go.mod" "$MACHINE:/data/home/sb-agent/go.mod"
 [[ -f "$ROOT/go.sum" ]] && $IB cp "$ROOT/go.sum" "$MACHINE:/data/home/sb-agent/go.sum"
-for dir in cmd control worker types config; do
+# The source tree is the agent's workspace on the box (what it reads and edits).
+for dir in "${SRC_DIRS[@]}"; do
+  [[ -d "$ROOT/$dir" ]] || continue
+  $IB exec "$MACHINE" -- rm -rf "/data/home/sb-agent/$dir"
   $IB cp -r "$ROOT/$dir" "$MACHINE:/data/home/sb-agent/"
 done
 $IB cp "$ROOT/scripts/instabox-start-worker.sh" "$MACHINE:/data/home/sb-agent/start-worker.sh"

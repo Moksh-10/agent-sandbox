@@ -1,37 +1,109 @@
 # Architecture
 
-## Split
+Three things are kept apart so each can fail or be replaced without the others noticing. The idea comes from Anthropic's [Scaling Managed Agents](https://www.anthropic.com/research/managed-agents).
 
-The **control plane** runs the agent loop (here: a fixed mock plan, no real LLM). It never runs `shell` or reads your repo directly.
-
-The **sandbox worker** runs on another process or VM. It only implements tools over HTTP.
+| Piece | Process | Owns | Does not know |
+|-------|---------|------|---------------|
+| **Session** | `session-service` :8081 | the append-only event log and session metadata | models, tools, sandboxes |
+| **Harness** (brain) | `harness` :8082 | the loop: call the model, route tool calls; also the credentialed tools | where the sandbox runs, how sandbox tools work |
+| **Hands** | `dispatch` :8080 + `sandbox-worker` | tool execution in an isolated workspace | the model, the conversation, any API key |
 
 ```
-  your laptop / server                         sandbox (local :9090 or Instabox)
- ┌─────────────────────────┐                ┌─────────────────────────┐
- │ control/loop.go         │   HTTP POST    │ worker/tools.go         │
- │  mock "model" turns     │ ─────────────► │  read, write, shell…    │
- │ control/remote.go       │                │ worker/server.go        │
- └─────────────────────────┘                └─────────────────────────┘
+ session :8081           harness :8082                          dispatch :8080
+┌──────────────┐        ┌───────────────────────┐              ┌──────────────────┐
+│ event log    │◄──emit─│ wake(session)         │──execute────►│ queue + registry │
+│ getEvents    │─replay►│ model <-> tools       │              └────────┬─────────┘
+└──────────────┘        │                       │                       │ long-poll (outbound)
+                        │  gateway (has keys) ──┼──► Exa, Context7      ▼
+                        └──────────┬────────────┘              sandbox-worker  (the only thing
+                                   │ chat                      that runs in the sandbox box)
+                            ┌──────▼──────┐
+                            │ Ollama      │
+                            └─────────────┘
 ```
 
-Instabox, E2B, or EC2 only change **how the worker gets a URL**. The control plane still calls `base_url + /v1/tools/execute`.
+## One step of the real agent loop
 
-## Sandbox URL
+1. `wake(sessionId)`: the harness loads the session and **replays its event log** into model context (`harness/history.go`).
+2. It decides which tools to offer (see below), shrinks old tool output if the history is near the context budget, and calls the model (`llm.Provider`, today `llm.Ollama`).
+3. The reply is appended to the log (`assistant.message`) before anything else happens.
+4. No tool calls: the reply is the final answer, the session completes.
+5. Tool calls: each is checked (offered? valid arguments? not a repeat?), then routed by kind. Gateway tools run in the harness; sandbox tools go to dispatch. The sandbox is allocated **on the first sandbox call**, so a session that only searches the web never provisions one.
+6. Results are appended (`tool.result`), fed back to the model, and the loop continues.
 
-Not stored in control-plane `.env` for each user. Either:
+Because every step lands in the log first, the harness holds no state worth keeping. If it dies mid-run, `wake` on any harness rebuilds the same context; tool calls the model asked for but never got answers to are re-run first.
 
-1. **Registry mode** (`SANDBOX_ALLOCATOR=pool`): worker registers on boot with its current URL.
-2. **Factory mode** (`SANDBOX_ALLOCATOR=orchestrator`): `cmd/sandbox-orchestrator` returns `{sandbox_id, base_url}` per session.
+## Tools and where they run
 
-## Files
+`tools/spec.go` is the single description of every tool: name, kind, parameters, the text the model reads, and validation. The harness turns it into the model's tool list; the worker and the gateway implement it.
 
-| File | Role |
-|------|------|
-| `control/mock_plan.go` | Fake tool batches |
-| `control/loop.go` | Turns + parallel dispatch |
-| `control/remote.go` | HTTP to worker |
-| `control/registry.go` | id → URL |
-| `control/pick.go` | Allocate/release sandbox for session |
-| `worker/tools.go` | Actual tool implementation |
-| `worker/register.go` | Worker → control plane registration |
+| Kind | Tools | Runs in | Why there |
+|------|-------|---------|-----------|
+| sandbox | `list_dir`, `read_file`, `write_file`, `edit_file`, `grep`, `shell` | the worker, inside the workspace | this is where model-written commands execute |
+| gateway | `web_search` (Exa), `resolve_library_id` + `query_docs` (Context7) | the harness | they need API keys, which must never be reachable from the sandbox |
+
+A gateway tool is offered only when its key is configured; the system prompt only mentions offered tools. `AGENT_READONLY` drops every tool marked as mutating, and `AGENT_TOOLS` is an allowlist. A call to a tool that was not offered is rejected even if the model invents it.
+
+The worker enforces its boundaries no matter what the model sends:
+
+- paths must resolve inside `SANDBOX_WORKSPACE` (`..` and symlink escapes are rejected)
+- output is capped, binary output is replaced by a note; long files are paged with `start_line` / `max_lines`
+- `edit_file` needs exactly one match, otherwise it changes nothing
+- `shell` has a timeout and kills the whole process group; `grep` never goes through a shell
+- commands run with the worker's own secrets removed from their environment (tokens, keys, service settings)
+
+## Outbound calls (gateway and model)
+
+Everything that calls a third party goes through the same safeguards (`gateway/upstream.go`, `retry/`):
+
+- jittered exponential backoff; the server's `Retry-After` is honored, but not waited out past 20 seconds
+- a circuit breaker per service that opens on network errors and 5xx, not on bad requests
+- a cap on concurrent calls per service, a timeout per attempt, a response size limit
+- redirects are never followed, so credentials cannot be sent to a host we did not choose
+- failures reach the model as `CODE: message` (`AUTH`, `QUOTA`, `RATE_LIMITED`, `INDEXING`, `UNAVAILABLE`, ...) with no key, URL or query text in them; the operator detail goes to the log
+
+## Failure handling
+
+Failures the model can act on become tool results instead of aborting the run:
+
+| Situation | What happens |
+|-----------|--------------|
+| Unknown tool, tool not offered, bad or missing argument | Error result naming the problem, the full contract and what was sent; never executed |
+| Sandbox stops responding | `sandbox.lost` event, the call returns an error, the next call provisions a fresh sandbox. Dispatch refuses calls for an unregistered worker immediately instead of stalling |
+| Same call three times in a row | Blocked with an explanation |
+| Too many tool calls in one reply | Extra calls skipped with an explanation |
+| History near the context window | Oldest tool output is replaced by a short stub (the log keeps the full text); if recent results alone are too big they are cut to head and tail. Messages are never removed, so call/result pairing stays valid |
+| Step budget used up | One last model call with tools disabled, asking for a summary |
+| Model unreachable / not installed | Session marked `failed` with a message saying what to run; re-waking resumes it |
+| Harness shutdown | New wakes refused, running sessions get a grace period, stragglers are interrupted and stay resumable |
+
+## Operating it
+
+- `GET /health` on every service: open, says only that the process is up (for probes).
+- `GET /ready` on the harness: checks the session service, dispatch, and the Ollama model, and lists the tools it will offer. Not ready while draining.
+- `GET /metrics` (auth required): Prometheus text for request counts/latency, session outcomes, tool calls, model tokens, rate-limit and shed counters.
+- Every request carries an `X-Request-ID` that is echoed in responses and error bodies, forwarded to downstream services, and logged, so one wake can be followed across all of them.
+- Errors share one shape: `{"error": {"code", "message", "request_id"}}`. A 500 never exposes its cause to the caller.
+- All settings are read once at startup and validated; a typo fails the process immediately.
+- Logging is JSON by default (`LOG_LEVEL`, `LOG_FORMAT=text` for local reading). Request and session ids come from the context; attribute names that look like secrets are redacted.
+- Inbound protection is shared: per-client rate limit, in-flight cap (load shedding), request body size limit, and HTTP server timeouts. Long-polls and `/health` are exempt from shedding/limits where that would break them.
+- Session create accepts `Idempotency-Key`; event append accepts a `key` field. Both survive restart when `SESSION_DATA_DIR` is set. The harness client always sends an event key and retries transient HTTP failures.
+- Waking a session that is already running returns `already_running` instead of starting a second loop. Past `AGENT_MAX_CONCURRENT_SESSIONS`, wake answers `429` with `Retry-After`.
+- Langfuse Cloud (optional): when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set on the harness, each wake exports an OTLP trace to `{LANGFUSE_BASE_URL}/api/public/otel` — root `agent` observation, nested `generation` (model rounds with token usage) and `tool` (sandbox/gateway). Failures never block the loop; shutdown flushes pending spans. Keys unset → no-op.
+
+## Modes
+
+`AGENT_MODE` (or `?mode=` on the wake request) picks the loop:
+
+- `mock`: `harness/mock.go` replays `mock_plan.go`, 28 calls in parallel batches, using fake search tools. No model, no keys.
+- `ollama`: `harness/agent.go`, the real loop above.
+
+Both use the same session, dispatch, and worker, which is the point of the split.
+
+## Getting a worker onto a box
+
+The worker only makes outbound calls (`GET /internal/workers/{id}/poll`, `POST …/results`), so it works behind NAT, e.g. on Instabox. `scripts/instabox-launch.sh` builds it, copies it to the box and starts it. Nothing else runs there, and it holds no API keys.
+
+## Reading order
+
+`types/event.go` → `session/store.go` → `tools/spec.go` → `harness/agent.go` → `harness/history.go` → `harness/compact.go` → `llm/ollama.go` → `gateway/upstream.go` → `gateway/exa.go` → `dispatch/dispatcher.go` → `worker/poll.go` → `worker/tools.go`

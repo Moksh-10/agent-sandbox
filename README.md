@@ -21,7 +21,20 @@ ollama pull qwen3:4b
 OLLAMA_MODEL=qwen3:4b go run ./cmd/cloud-agent -provider ollama -data ./cloud-agent-data
 ```
 
-The Ollama provider defaults to `qwen3:4b` at `http://127.0.0.1:11434`. Set `OLLAMA_HOST` to use an Ollama server that the agent service can reach. Set `OLLAMA_NUM_CTX` to change the context window from 32768 tokens, or set it to `0` to use the Ollama server's default. Set `OLLAMA_NUM_PREDICT` to change the 4096-token generation limit. Set `OLLAMA_THINK=false` to disable thinking on models that support it. Ollama runs outside the workspace containers, so tool execution stays isolated from inference. [Ollama tool-calling documentation](https://docs.ollama.com/capabilities/tool-calling)
+The Ollama provider defaults to `qwen3:4b` at `http://127.0.0.1:11434`. Set `OLLAMA_HOST` to use an Ollama server that the agent service can reach. Set `OLLAMA_NUM_CTX` to change the context window from 8192 tokens, or set it to `0` to use the Ollama server's default. Set `OLLAMA_NUM_PREDICT` to change the 4096-token generation limit. Set `OLLAMA_THINK=false` to disable thinking on models that support it. Ollama runs outside the workspace containers, so tool execution stays isolated from inference. [Ollama tool-calling documentation](https://docs.ollama.com/capabilities/tool-calling)
+
+For a low-memory local run, use a model that is already installed. If Ollama is stopped, start it with one loaded model and one request at a time. [Ollama memory and concurrency settings](https://docs.ollama.com/faq#how-does-ollama-handle-concurrent-requests)
+
+```sh
+OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=30s ollama serve
+```
+
+In a separate terminal, use a 4K context for the lightweight model.
+
+```sh
+OLLAMA_MODEL=qwen2.5:1.5b OLLAMA_NUM_CTX=4096 OLLAMA_NUM_PREDICT=1024 go run ./cmd/cloud-agent -provider ollama
+```
+
 
 ### Claude
 

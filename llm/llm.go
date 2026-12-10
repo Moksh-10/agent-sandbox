@@ -42,8 +42,9 @@ type ToolDef struct {
 }
 
 type Request struct {
-	Messages []Message
-	Tools    []ToolDef // empty = the model must answer in text
+	Messages        []Message
+	Tools           []ToolDef // empty = the model must answer in text
+	DisableThinking bool      // skip optional reasoning for mechanical tasks
 }
 
 type Usage struct {

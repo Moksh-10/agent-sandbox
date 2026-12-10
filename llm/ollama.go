@@ -221,6 +221,10 @@ func serverMessage(raw []byte) string {
 
 func (o *Ollama) toWire(req Request) wireRequest {
 	wr := wireRequest{Model: o.Model, Think: o.Think}
+	if req.DisableThinking && o.Think != nil && *o.Think {
+		think := false
+		wr.Think = &think
+	}
 	opts := map[string]any{"temperature": o.Temperature}
 	if o.NumCtx > 0 {
 		opts["num_ctx"] = o.NumCtx

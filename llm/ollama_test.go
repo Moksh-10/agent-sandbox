@@ -234,3 +234,18 @@ func TestChatHonoursContext(t *testing.T) {
 		t.Fatal("context deadline was not honoured")
 	}
 }
+
+func TestOllamaCanSkipThinkingForOneRequest(t *testing.T) {
+	enabled := true
+	client := NewOllama("http://localhost:11434", "test")
+	client.Think = &enabled
+
+	summary := client.toWire(Request{DisableThinking: true})
+	if summary.Think == nil || *summary.Think {
+		t.Fatal("summary request should disable thinking")
+	}
+	coding := client.toWire(Request{})
+	if coding.Think == nil || !*coding.Think {
+		t.Fatal("coding request should preserve thinking")
+	}
+}

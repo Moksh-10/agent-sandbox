@@ -92,7 +92,7 @@ func modelProvider(provider string) (llm.Provider, error) {
 		model := llm.NewOllama(endpoint.String(), name)
 		model.HTTP.Timeout = 3 * time.Minute
 		model.Temperature = 0.2
-		model.NumCtx, err = nonnegativeEnv("OLLAMA_NUM_CTX", 32768)
+		model.NumCtx, err = nonnegativeEnv("OLLAMA_NUM_CTX", 8192)
 		if err != nil {
 			return nil, err
 		}

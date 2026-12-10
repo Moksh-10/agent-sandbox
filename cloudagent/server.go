@@ -143,6 +143,11 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	session, ok := s.load(w, r)
+	if ok && s.active[session.ID].kind == agentRun {
+		// A terminal checkpoint can be saved just before the worker releases
+		// the session. Keep polling until exports and follow-ups can proceed.
+		session.Status, session.Error = running, ""
+	}
 	s.mu.Unlock()
 	if ok {
 		if session.Status == running {

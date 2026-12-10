@@ -353,3 +353,39 @@ func TestCreateSessionPinsAFullRepositoryCommit(t *testing.T) {
 		t.Fatalf("unexpected checkout revision: %q", session.BaseCommit)
 	}
 }
+
+func TestSessionPollWaitsForWorkerReleaseBeforeReportingCompletion(t *testing.T) {
+	server, err := NewServer(t.TempDir(), "test-token", nil, &fakeSandbox{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	id := "81f6669d-f0b4-4a72-8de9-e1d2c805a040"
+	session := Session{ID: id, Status: completed, WorkspaceReady: true}
+	if err := server.agent.store.save(&session); err != nil {
+		t.Fatal(err)
+	}
+	server.active[id] = operation{kind: agentRun}
+
+	handler := server.Handler()
+	path := "/v1/sessions/" + id
+	response := doRequest(t, handler, http.MethodGet, path, "", 200)
+	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Status != running {
+		t.Fatalf("reported %q while the worker still owns the session", session.Status)
+	}
+	doRequest(t, handler, http.MethodGet, path+"/workspace", "", 409)
+
+	delete(server.active, id)
+	response = doRequest(t, handler, http.MethodGet, path, "", 200)
+	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Status != completed {
+		t.Fatalf("reported %q after the worker released the session", session.Status)
+	}
+	doRequest(t, handler, http.MethodGet, path+"/workspace", "", 200)
+}

@@ -27,7 +27,16 @@ const (
 	workspaceExport
 )
 
+type operation struct {
+	kind   activity
+	cancel context.CancelCauseFunc
+}
+
+var errCanceledByUser = errors.New("turn canceled by user")
+
 var repositoryURL = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+
+var baseCommitSHA = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
 type Server struct {
 	agent   agent
@@ -36,7 +45,7 @@ type Server struct {
 	cancel  context.CancelFunc
 	token   [32]byte
 	mu      sync.Mutex
-	active  map[string]activity
+	active  map[string]operation
 	workers sync.WaitGroup
 }
 
@@ -53,7 +62,7 @@ func NewServer(dir, token string, model llm.Provider, sandbox Sandbox) (*Server,
 	return &Server{
 		agent: agent{model: model, sandbox: sandbox, store: state},
 		lock:  lock, ctx: ctx, cancel: cancel, token: sha256.Sum256([]byte(token)),
-		active: make(map[string]activity),
+		active: make(map[string]operation),
 	}, nil
 }
 
@@ -70,10 +79,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("POST /v1/sessions", s.create)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.get)
 	mux.HandleFunc("POST /v1/sessions/{id}/messages", s.followup)
 	mux.HandleFunc("POST /v1/sessions/{id}/resume", s.resume)
+	mux.HandleFunc("POST /v1/sessions/{id}/cancel", s.cancelTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/workspace", s.archive)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" {
@@ -88,9 +99,25 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+// Providers with a cheap readiness check can report it without generating text.
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	for _, dependency := range []any{s.agent.sandbox, s.agent.model} {
+		if checker, ok := dependency.(interface{ Ping(context.Context) error }); ok {
+			if err := checker.Ping(ctx); err != nil {
+				problem(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 type request struct {
 	Prompt     string `json:"prompt"`
 	Repository string `json:"repository,omitempty"`
+	BaseCommit string `json:"base_commit,omitempty"`
 }
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
@@ -103,17 +130,30 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusBadRequest, "repository must be a public GitHub HTTPS URL")
 		return
 	}
+	if input.BaseCommit != "" && (input.Repository == "" || !baseCommitSHA.MatchString(input.BaseCommit)) {
+		problem(w, http.StatusBadRequest, "base_commit requires a repository and a full 40-character commit SHA")
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	session := Session{ID: uuid.NewString(), Repository: input.Repository}
+	session := Session{ID: uuid.NewString(), Repository: input.Repository, BaseCommit: strings.ToLower(input.BaseCommit)}
 	s.start(w, session, input.Prompt)
 }
 
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	session, ok := s.load(w, r)
+	s.mu.Unlock()
 	if ok {
+		if session.Status == running {
+			if !session.WorkspaceReady {
+				session.Phase = "preparing_workspace"
+			} else if calls := remainingCalls(session.Messages); len(calls) > 0 {
+				session.Phase, session.ActiveTool = "running_tool", calls[0].Name
+			} else {
+				session.Phase = "waiting_for_model"
+			}
+		}
 		reply(w, http.StatusOK, session)
 	}
 }
@@ -124,8 +164,8 @@ func (s *Server) followup(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if input.Repository != "" {
-		problem(w, http.StatusBadRequest, "repository is set when creating the session")
+	if input.Repository != "" || input.BaseCommit != "" {
+		problem(w, http.StatusBadRequest, "repository and base_commit are set when creating the session")
 		return
 	}
 	s.mu.Lock()
@@ -148,15 +188,31 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if session.Status != interrupted && session.Status != failed {
-		problem(w, http.StatusConflict, "only interrupted or failed sessions can resume")
+	if session.Status != interrupted && session.Status != failed && session.Status != canceled {
+		problem(w, http.StatusConflict, "only interrupted, failed, or canceled sessions can resume")
 		return
 	}
 	s.start(w, session, "")
 }
 
+func (s *Server) cancelTurn(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.load(w, r)
+	if !ok {
+		return
+	}
+	operation := s.active[session.ID]
+	if operation.kind != agentRun || session.Status != running {
+		problem(w, http.StatusConflict, "session has no running turn to cancel")
+		return
+	}
+	operation.cancel(errCanceledByUser)
+	w.WriteHeader(http.StatusAccepted)
+}
+
 func (s *Server) start(w http.ResponseWriter, session Session, prompt string) {
-	if s.active[session.ID] != 0 {
+	if s.active[session.ID].kind != 0 {
 		problem(w, http.StatusConflict, "session is busy")
 		return
 	}
@@ -173,16 +229,18 @@ func (s *Server) start(w http.ResponseWriter, session Session, prompt string) {
 		problem(w, http.StatusInternalServerError, "could not save session")
 		return
 	}
-	s.active[session.ID] = agentRun
+	ctx, cancel := context.WithCancelCause(s.ctx)
+	s.active[session.ID] = operation{kind: agentRun, cancel: cancel}
 	s.workers.Add(1)
-	go s.run(session)
+	go s.run(ctx, cancel, session)
 	w.Header().Set("Location", "/v1/sessions/"+session.ID)
 	reply(w, http.StatusAccepted, map[string]string{"id": session.ID, "status": running})
 }
 
-func (s *Server) run(session Session) {
+func (s *Server) run(ctx context.Context, cancel context.CancelCauseFunc, session Session) {
 	defer s.release(session.ID)
-	if err := s.agent.run(s.ctx, &session); err != nil {
+	defer cancel(nil)
+	if err := s.agent.run(ctx, &session); err != nil {
 		log.Printf("session %s: %v", session.ID, err)
 		saved, loadErr := s.agent.store.load(session.ID)
 		if loadErr != nil {
@@ -191,6 +249,12 @@ func (s *Server) run(session Session) {
 		}
 		if saved.Status == running {
 			saved.Status, saved.Error = failed, err.Error()
+			switch cause := context.Cause(ctx); {
+			case errors.Is(cause, errCanceledByUser):
+				saved.Status, saved.Error = canceled, ""
+			case errors.Is(cause, context.Canceled):
+				saved.Status, saved.Error = interrupted, ""
+			}
 			if saveErr := s.agent.store.save(&saved); saveErr != nil {
 				log.Printf("save failed session %s: %v", session.ID, saveErr)
 			}
@@ -220,7 +284,7 @@ func (s *Server) load(w http.ResponseWriter, r *http.Request) (Session, bool) {
 		log.Printf("load session %s: %v", id, err)
 		problem(w, http.StatusInternalServerError, "could not load session")
 	default:
-		if session.Status == running && s.active[id] != agentRun {
+		if session.Status == running && s.active[id].kind != agentRun {
 			session.Status = interrupted
 		}
 		return session, true
@@ -235,7 +299,7 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		return
 	}
-	if s.active[session.ID] != 0 || !session.WorkspaceReady {
+	if s.active[session.ID].kind != 0 || !session.WorkspaceReady {
 		s.mu.Unlock()
 		problem(w, http.StatusConflict, "workspace must be ready and idle")
 		return
@@ -245,7 +309,7 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusServiceUnavailable, "service is busy")
 		return
 	}
-	s.active[session.ID] = workspaceExport
+	s.active[session.ID] = operation{kind: workspaceExport}
 	s.workers.Add(1)
 	s.mu.Unlock()
 	defer s.release(session.ID)

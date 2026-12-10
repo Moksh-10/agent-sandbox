@@ -19,7 +19,7 @@ type ToolResult struct {
 }
 
 type Sandbox interface {
-	Prepare(ctx context.Context, id, repository string, ready bool) error
+	Prepare(ctx context.Context, id, repository, baseCommit string, ready bool) error
 	Execute(ctx context.Context, id string, call types.ToolCall) (ToolResult, error)
 	Archive(ctx context.Context, id string, out io.Writer) error
 }
@@ -28,7 +28,12 @@ type Docker struct {
 	Image string
 }
 
-func (d Docker) Prepare(ctx context.Context, id, repository string, ready bool) error {
+func (d Docker) Ping(ctx context.Context) error {
+	_, err := dockerOutput(ctx, "image", "inspect", "--format", "{{.Id}}", d.Image)
+	return err
+}
+
+func (d Docker) Prepare(ctx context.Context, id, repository, baseCommit string, ready bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	if ready {
@@ -49,7 +54,13 @@ func (d Docker) Prepare(ctx context.Context, id, repository string, ready bool) 
 set -eu
 if [ -d /workspace/project ]; then exit 0; fi
 rm -rf /workspace/.checkout
-if [ -n "$1" ]; then
+if [ -n "$2" ]; then
+  git init -q /workspace/.checkout
+  git -C /workspace/.checkout remote add origin "$1"
+  GIT_TERMINAL_PROMPT=0 git -C /workspace/.checkout -c credential.helper= fetch --depth 1 --no-tags origin "$2"
+  git -C /workspace/.checkout checkout -q --detach FETCH_HEAD
+  [ "$(git -C /workspace/.checkout rev-parse HEAD)" = "$2" ]
+elif [ -n "$1" ]; then
   GIT_TERMINAL_PROMPT=0 git -c credential.helper= clone --depth 1 --no-tags -- "$1" /workspace/.checkout
 else
   mkdir /workspace/.checkout
@@ -58,7 +69,7 @@ fi
 mv /workspace/.checkout /workspace/project
 `
 	return d.run(ctx, id, network, false, nil, io.Discard,
-		"sh", "-c", initialize, "initialize", repository)
+		"sh", "-c", initialize, "initialize", repository, baseCommit)
 }
 
 func (d Docker) Execute(ctx context.Context, id string, call types.ToolCall) (ToolResult, error) {
@@ -95,10 +106,11 @@ func (d Docker) run(ctx context.Context, id, network string, readonly bool, in i
 	if readonly {
 		mount += ",readonly"
 	}
+	// Compilers execute generated test binaries from the temporary directory.
 	args := []string{"run", "--rm", "--interactive", "--init", "--name", name,
 		"--pull=never", "--network", network, "--read-only", "--user=10001:10001", "--cap-drop=ALL",
 		"--security-opt=no-new-privileges", "--pids-limit=256", "--memory=1g", "--cpus=2",
-		"--log-driver=none", "--tmpfs=/tmp:rw,nosuid,nodev,size=512m", "--mount", mount, d.Image}
+		"--log-driver=none", "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=512m", "--mount", mount, d.Image}
 	cmd := exec.CommandContext(ctx, "docker", append(args, command...)...)
 	var diagnostic bytes.Buffer
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, &diagnostic

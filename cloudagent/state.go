@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/Moksh-10/agent-sandbox/llm"
 )
@@ -14,6 +15,7 @@ const (
 	running     = "running"
 	completed   = "completed"
 	failed      = "failed"
+	canceled    = "canceled"
 	interrupted = "interrupted"
 )
 
@@ -22,8 +24,12 @@ const (
 type Session struct {
 	ID               string        `json:"id"`
 	Repository       string        `json:"repository,omitempty"`
+	BaseCommit       string        `json:"base_commit,omitempty"`
 	Status           string        `json:"status"`
 	Error            string        `json:"error,omitempty"`
+	Phase            string        `json:"phase,omitempty"`
+	ActiveTool       string        `json:"active_tool,omitempty"`
+	UpdatedAt        *time.Time    `json:"updated_at,omitempty"`
 	WorkspaceReady   bool          `json:"workspace_ready"`
 	Messages         []llm.Message `json:"messages"`
 	Summary          string        `json:"summary,omitempty"`
@@ -48,6 +54,8 @@ func (s store) load(id string) (Session, error) {
 }
 
 func (s store) save(session *Session) error {
+	now := time.Now().UTC()
+	session.UpdatedAt = &now
 	file, err := os.CreateTemp(s.root, ".session-*")
 	if err != nil {
 		return err

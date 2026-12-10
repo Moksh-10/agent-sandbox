@@ -21,8 +21,10 @@ type Ollama struct {
 	Host        string // e.g. http://127.0.0.1:11434
 	Model       string
 	Temperature float64
-	NumCtx      int // context window in tokens; 0 = server default
-	MaxRetries  int // extra attempts for connection errors and 5xx
+	NumCtx      int   // context window in tokens; 0 = server default
+	NumPredict  int   // generation limit in tokens; 0 = server default
+	Think       *bool // nil uses the model default
+	MaxRetries  int   // extra attempts for connection errors and 5xx
 	HTTP        *http.Client
 	Backoff     time.Duration // first retry delay, doubled each time
 }
@@ -39,6 +41,9 @@ func NewOllama(host, model string) *Ollama {
 	}
 }
 
+// ContextWindow reports the configured context length. Zero leaves it to Ollama.
+func (o *Ollama) ContextWindow() int { return o.NumCtx }
+
 // ---- wire format ------------------------------------------------------
 
 type wireRequest struct {
@@ -46,6 +51,7 @@ type wireRequest struct {
 	Messages []wireMessage  `json:"messages"`
 	Tools    []wireTool     `json:"tools,omitempty"`
 	Stream   bool           `json:"stream"`
+	Think    *bool          `json:"think,omitempty"`
 	Options  map[string]any `json:"options,omitempty"`
 }
 
@@ -73,11 +79,12 @@ type wireTool struct {
 }
 
 type wireResponse struct {
-	Message         wireMessage `json:"message"`
-	DoneReason      string      `json:"done_reason"`
-	PromptEvalCount int         `json:"prompt_eval_count"`
-	EvalCount       int         `json:"eval_count"`
-	Error           string      `json:"error"`
+	Message               wireMessage `json:"message"`
+	DoneReason            string      `json:"done_reason"`
+	PromptEvalCount       int         `json:"prompt_eval_count"`
+	PromptEvalCachedCount int         `json:"prompt_eval_cached_count"`
+	EvalCount             int         `json:"eval_count"`
+	Error                 string      `json:"error"`
 }
 
 // ---- Provider ---------------------------------------------------------
@@ -213,10 +220,13 @@ func serverMessage(raw []byte) string {
 }
 
 func (o *Ollama) toWire(req Request) wireRequest {
-	wr := wireRequest{Model: o.Model, Stream: false}
+	wr := wireRequest{Model: o.Model, Think: o.Think}
 	opts := map[string]any{"temperature": o.Temperature}
 	if o.NumCtx > 0 {
 		opts["num_ctx"] = o.NumCtx
+	}
+	if o.NumPredict > 0 {
+		opts["num_predict"] = o.NumPredict
 	}
 	wr.Options = opts
 
@@ -253,8 +263,11 @@ func fromWire(wr wireResponse) Response {
 		})
 	}
 	return Response{
-		Message:    msg,
-		Usage:      Usage{PromptTokens: wr.PromptEvalCount, CompletionTokens: wr.EvalCount},
+		Message: msg,
+		Usage: Usage{
+			PromptTokens: wr.PromptEvalCount, CompletionTokens: wr.EvalCount,
+			CacheReadTokens: wr.PromptEvalCachedCount,
+		},
 		StopReason: wr.DoneReason,
 	}
 }

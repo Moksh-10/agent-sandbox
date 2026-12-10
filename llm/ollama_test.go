@@ -29,11 +29,15 @@ func TestChatRequestAndToolCallResponse(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"message": {"role":"assistant","content":"","tool_calls":[
 				{"function":{"name":"read_file","arguments":{"path":"a.go","start_line":1000000,"flag":true}}}]},
-			"done_reason":"stop","prompt_eval_count":42,"eval_count":7}`))
+			"done_reason":"stop","prompt_eval_count":42,"prompt_eval_cached_count":12,"eval_count":7}`))
 	}))
 	defer srv.Close()
 
-	resp, err := newTestClient(srv.URL).Chat(context.Background(), Request{
+	c := newTestClient(srv.URL)
+	think := false
+	c.Think = &think
+	c.NumPredict = 512
+	resp, err := c.Chat(context.Background(), Request{
 		Messages: []Message{
 			{Role: RoleSystem, Content: "sys"},
 			{Role: RoleUser, Content: "go"},
@@ -47,10 +51,10 @@ func TestChatRequestAndToolCallResponse(t *testing.T) {
 	}
 
 	// Request shape.
-	if got["model"] != "qwen3" || got["stream"] != false {
-		t.Fatalf("model/stream wrong: %v", got)
+	if got["model"] != "qwen3" || got["stream"] != false || got["think"] != false {
+		t.Fatalf("model, stream or think wrong: %v", got)
 	}
-	if opts, _ := got["options"].(map[string]any); opts["num_ctx"] != float64(4096) {
+	if opts, _ := got["options"].(map[string]any); opts["num_ctx"] != float64(4096) || opts["num_predict"] != float64(512) {
 		t.Fatalf("options = %v", got["options"])
 	}
 	msgs, _ := got["messages"].([]any)
@@ -79,7 +83,7 @@ func TestChatRequestAndToolCallResponse(t *testing.T) {
 	if args["path"] != "a.go" || args["start_line"] != "1000000" || args["flag"] != "true" {
 		t.Fatalf("args = %v (large ints must not become 1e+06)", args)
 	}
-	if resp.Usage.PromptTokens != 42 || resp.Usage.CompletionTokens != 7 {
+	if resp.Usage.PromptTokens != 42 || resp.Usage.CompletionTokens != 7 || resp.Usage.CacheReadTokens != 12 {
 		t.Fatalf("usage = %+v", resp.Usage)
 	}
 }

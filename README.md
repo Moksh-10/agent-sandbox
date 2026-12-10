@@ -2,20 +2,40 @@
 
 Run one Go service on a Linux server with Docker. It accepts a prompt over HTTP, starts a background turn, and launches a fresh container for each workspace tool call. A Docker volume preserves the workspace and a local JSON checkpoint preserves the full transcript and turn status.
 
-The agent has directory listing, file reads and edits, search, shell, and one synchronous read-only subagent tool. Claude requests use prompt caching and retry transient failures. Long conversations are summarized for model context while the full transcript remains available through the API.
+The agent has directory listing, file reads and edits, search, shell, and one synchronous read-only subagent tool. Claude and Ollama requests retry transient failures and report cache hits when the provider makes them available. Long conversations are summarized for model context while the full transcript remains available through the API.
 
 ## Run
 
-On the machine running Docker, build the sandbox image and start the service. Set `ANTHROPIC_MODEL` to a Claude model available to your account, and export `ANTHROPIC_API_KEY` and `SB_AGENT_TOKEN` in the service environment.
+Build the sandbox image on the machine running Docker. Export `SB_AGENT_TOKEN` in the agent service environment for both providers.
 
 ```sh
 docker build -f deploy/cloud-sandbox.Dockerfile -t sb-agent-cloud-sandbox:local .
-go run ./cmd/cloud-agent -data ./cloud-agent-data
 ```
 
-The server defaults to `127.0.0.1:8090`. Use an HTTPS reverse proxy or SSH tunnel for remote access. Keep the data directory and the Docker volumes on persistent disks, and keep one server process per data directory.
+### Ollama
 
-Create a session with a public GitHub repository, or omit `repository` for an empty workspace.
+Start `ollama serve` in a separate terminal if Ollama is idle. Download a tool-capable model if you need one, then run the agent with the Ollama provider.
+
+```sh
+ollama pull qwen3:4b
+OLLAMA_MODEL=qwen3:4b go run ./cmd/cloud-agent -provider ollama -data ./cloud-agent-data
+```
+
+The Ollama provider defaults to `qwen3:4b` at `http://127.0.0.1:11434`. Set `OLLAMA_HOST` to use an Ollama server that the agent service can reach. Set `OLLAMA_NUM_CTX` to change the context window from 32768 tokens, or set it to `0` to use the Ollama server's default. Set `OLLAMA_NUM_PREDICT` to change the 4096-token generation limit. Set `OLLAMA_THINK=false` to disable thinking on models that support it. Ollama runs outside the workspace containers, so tool execution stays isolated from inference. [Ollama tool-calling documentation](https://docs.ollama.com/capabilities/tool-calling)
+
+### Claude
+
+Export `ANTHROPIC_API_KEY` and set `ANTHROPIC_MODEL` to a Claude model available to your account. Claude is the default provider.
+
+```sh
+go run ./cmd/cloud-agent -provider anthropic -data ./cloud-agent-data
+```
+
+### Sessions
+
+The server defaults to `127.0.0.1:8090`. Use an HTTPS reverse proxy or SSH tunnel for remote access. Keep the data directory and the Docker volumes on persistent disks, and keep one server process per data directory. Authenticated `GET /readyz` checks that the Docker image is available and, when using Ollama, that the configured model is installed.
+
+Create a session with a public GitHub repository, or omit `repository` for an empty workspace. For a reproducible checkout, include `base_commit` with the full 40-character commit SHA.
 
 ```sh
 BASE=http://127.0.0.1:8090
@@ -27,13 +47,20 @@ ID=$(curl -fsS "$BASE/v1/sessions" \
 curl -fsS "$BASE/v1/sessions/$ID" -H "Authorization: Bearer $SB_AGENT_TOKEN" | jq
 ```
 
-Poll that URL for `status` and `messages`. A completed turn ends with an assistant message. The response also reports Claude cache read and write token counts.
+Poll that URL for `status`, `messages`, and the last checkpoint time in `updated_at`. While a turn runs, `phase` reports workspace setup, tool execution, or the wait for the model. The current workspace tool also appears in `active_tool`. A completed turn ends with an assistant message. The response includes cache read and write token counts when the model provider reports them.
 
 - Send another prompt with `POST /v1/sessions/$ID/messages` and a JSON body of `{"prompt":"…"}`.
-- Resume a failed or interrupted turn with `POST /v1/sessions/$ID/resume` and the same bearer token. If a tool's outcome was uncertain at the last checkpoint, the agent inspects the workspace before trying it again.
+- Stop a running turn with `POST /v1/sessions/$ID/cancel`. Poll the session until it reports `canceled`.
+- Resume a failed, interrupted, or canceled turn with `POST /v1/sessions/$ID/resume` and the same bearer token. If a tool's outcome was uncertain at the last checkpoint, the agent inspects the workspace before trying it again.
 - Download project files, including Git metadata and uncommitted edits, with the same bearer token and `GET /v1/sessions/$ID/workspace`. Save the response as `workspace.tar.gz`.
 
 The sandbox image includes Go and Git. Repository checkout uses network access to GitHub. Tool containers run offline with only their session volume mounted and receive no API keys. Bake project dependencies into a custom image using the same sandbox user and tool binary, then pass it with `-image`. The service is designed for a single trusted operator on a dedicated Docker host. Session files and Docker volumes remain on that host until the operator removes them.
+
+Verify that the sandbox can execute a program generated in its temporary directory.
+
+```sh
+CLOUD_AGENT_TEST_IMAGE=sb-agent-cloud-sandbox:local go test ./cloudagent -run TestDockerShellExecutesTemporaryPrograms -v
+```
 
 ## Managed-agents reference
 

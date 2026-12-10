@@ -53,3 +53,6 @@ Desktop.ini
 
 # Optional local tooling
 .cursor/
+
+# Durable cloud-agent sessions
+/cloud-agent-data/

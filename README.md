@@ -1,4 +1,41 @@
-# agent-sandbox
+# Minimal cloud coding agent
+
+Run one Go service on a Linux server with Docker. It accepts a prompt over HTTP, starts a background turn, and launches a fresh container for each workspace tool call. A Docker volume preserves the workspace and a local JSON checkpoint preserves the full transcript and turn status.
+
+The agent has directory listing, file reads and edits, search, shell, and one synchronous read-only subagent tool. Claude requests use prompt caching and retry transient failures. Long conversations are summarized for model context while the full transcript remains available through the API.
+
+## Run
+
+On the machine running Docker, build the sandbox image and start the service. Set `ANTHROPIC_MODEL` to a Claude model available to your account, and export `ANTHROPIC_API_KEY` and `SB_AGENT_TOKEN` in the service environment.
+
+```sh
+docker build -f deploy/cloud-sandbox.Dockerfile -t sb-agent-cloud-sandbox:local .
+go run ./cmd/cloud-agent -data ./cloud-agent-data
+```
+
+The server defaults to `127.0.0.1:8090`. Use an HTTPS reverse proxy or SSH tunnel for remote access. Keep the data directory and the Docker volumes on persistent disks, and keep one server process per data directory.
+
+Create a session with a public GitHub repository, or omit `repository` for an empty workspace.
+
+```sh
+BASE=http://127.0.0.1:8090
+ID=$(curl -fsS "$BASE/v1/sessions" \
+  -H "Authorization: Bearer $SB_AGENT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"repository":"https://github.com/octocat/Hello-World","prompt":"Read the README and explain what is in this project."}' | jq -r .id)
+
+curl -fsS "$BASE/v1/sessions/$ID" -H "Authorization: Bearer $SB_AGENT_TOKEN" | jq
+```
+
+Poll that URL for `status` and `messages`. A completed turn ends with an assistant message. The response also reports Claude cache read and write token counts.
+
+- Send another prompt with `POST /v1/sessions/$ID/messages` and a JSON body of `{"prompt":"…"}`.
+- Resume a failed or interrupted turn with `POST /v1/sessions/$ID/resume` and the same bearer token. If a tool's outcome was uncertain at the last checkpoint, the agent inspects the workspace before trying it again.
+- Download project files, including Git metadata and uncommitted edits, with the same bearer token and `GET /v1/sessions/$ID/workspace`. Save the response as `workspace.tar.gz`.
+
+The sandbox image includes Go and Git. Repository checkout uses network access to GitHub. Tool containers run offline with only their session volume mounted and receive no API keys. Bake project dependencies into a custom image using the same sandbox user and tool binary, then pass it with `-image`. The service is designed for a single trusted operator on a dedicated Docker host. Session files and Docker volumes remain on that host until the operator removes them.
+
+## Managed-agents reference
 
 A learning project: a coding agent where the **brain** (model + loop) and the **hands** (sandboxed tools) run as separate services, with a durable **session log** between them.
 

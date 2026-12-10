@@ -20,15 +20,18 @@ const (
 )
 
 type ToolCall struct {
+	ID        string `json:",omitempty"`
 	Name      string
 	Arguments map[string]any
 }
 
 type Message struct {
-	Role      Role
-	Content   string
-	ToolCalls []ToolCall // assistant messages only
-	ToolName  string     // tool messages only: which tool produced Content
+	Role       Role
+	Content    string
+	ToolCalls  []ToolCall // assistant messages only
+	ToolName   string     // tool messages only: which tool produced Content
+	ToolCallID string     `json:",omitempty"`
+	ToolError  bool       `json:",omitempty"`
 }
 
 // ToolDef is a tool offered to the model. Parameters is a JSON schema.
@@ -46,6 +49,8 @@ type Request struct {
 type Usage struct {
 	PromptTokens     int
 	CompletionTokens int
+	CacheReadTokens  int
+	CacheWriteTokens int
 }
 
 type Response struct {
